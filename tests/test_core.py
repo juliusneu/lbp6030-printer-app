@@ -1,6 +1,8 @@
 """Self-contained tests (no printer, no vendor software): python3 -m unittest discover tests"""
 import http.client
 import os
+import shutil
+import socket
 import struct
 import sys
 import tempfile
@@ -142,6 +144,30 @@ class Media(unittest.TestCase):
         self.assertEqual(server.paper_for_size(21000, 29700), "iso_a4_210x297mm")
 
 
+class Delivery(unittest.TestCase):
+    def test_slow_printer(self):
+        """the printer takes data only as fast as it prints: a transfer longer than the stall time must not fail"""
+        srv = socket.create_server(("127.0.0.1", 0))
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        got = bytearray()
+
+        def printer():
+            conn, _ = srv.accept()
+            with conn:
+                while chunk := conn.recv(32768):
+                    got.extend(chunk)
+                    time.sleep(0.02)
+        t = threading.Thread(target=printer, daemon=True)
+        t.start()
+        data = os.urandom(3 << 20)
+        start = time.time()
+        device.send(data, "127.0.0.1", srv.getsockname()[1], stall=0.3)
+        t.join()
+        srv.close()
+        self.assertGreater(time.time() - start, 0.6)
+        self.assertEqual(bytes(got), data)
+
+
 class Ipp(unittest.TestCase):
     def test_roundtrip(self):
         size = {"x-dimension": (ipp.INTEGER, [21000]), "y-dimension": (ipp.INTEGER, [29700])}
@@ -247,6 +273,7 @@ class Server(unittest.TestCase):
 
     def start(self, dry_run):
         printer = server.Printer("127.0.0.1", "test", 0, dry_run=dry_run)
+        self.addCleanup(shutil.rmtree, printer.spool, True)
         httpd = server.make_server(0)
         httpd.printer = printer
         threading.Thread(target=httpd.serve_forever, daemon=True).start()

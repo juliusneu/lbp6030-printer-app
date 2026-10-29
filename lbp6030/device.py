@@ -97,11 +97,23 @@ def validate(buf, max_sheets=None):
                           sizes=[(p["w"], p["h"], p["bpp"]) for p in pages])
 
 
-def send(buf, host, port=9100, timeout=30):
-    """one-way delivery; returns whatever the printer sent back (normally nothing)"""
-    s = socket.create_connection((host, port), timeout=timeout)
+def send(buf, host, port=9100, stall=30, timeout=1800, report=lambda st: None):
+    """one-way delivery; returns whatever the printer sent back (normally nothing).
+    The printer takes data only as fast as it prints, so a long job takes minutes to send. When no data is taken for
+    `stall` seconds (warming up, out of paper), sending goes on while the printer still answers SNMP, up to `timeout`
+    seconds in all."""
+    end = time.time() + timeout
+    s = socket.create_connection((host, port), timeout=stall)
     try:
-        s.sendall(buf)
+        view = memoryview(buf)
+        while view:
+            try:
+                view = view[s.send(view[:1 << 16]):]
+            except socket.timeout:
+                st = status(host)
+                report(st)
+                if not st["reachable"] or time.time() > end:
+                    raise
         s.shutdown(socket.SHUT_WR)
         s.settimeout(3)
         rx = b""

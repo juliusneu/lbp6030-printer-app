@@ -495,7 +495,7 @@ class Printer:
             st = self._refresh()
         if not st["reachable"]:
             return False, f"Printer {self.host} is not reachable (switched off?)"
-        device.send(data, self.host)
+        device.send(data, self.host, report=self._set_status)
         if st["pages"] is None:
             return True, "Sent; the printer reports no page counter, so printing is not confirmed."
         ok = device.wait_printed(self.host, st["pages"], info["sheets"], self._set_status, timeout=1800)
