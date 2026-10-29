@@ -34,6 +34,7 @@ class Request:
         self.operation, self.request_id = struct.unpack(">HI", data[2:8])
         self.groups = []        # [(group tag, {name: (value tag, [values])})]
         self.data = b""         # document data after the attributes
+        self.offset = len(data)  # where it starts
         try:
             self._parse(data, 8)
         except (struct.error, IndexError, KeyError, TypeError) as e:
@@ -45,7 +46,7 @@ class Request:
             tag = data[i]
             i += 1
             if tag == END:
-                self.data = data[i:]
+                self.data, self.offset = data[i:], i
                 return
             if tag < 0x10:
                 if stack:

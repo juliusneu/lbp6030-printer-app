@@ -1,6 +1,8 @@
 // Render PDF pages to 8-bit gray PGM files (255 = white) with Quartz, without anti-aliasing unless "aa" is given.
 // Used instead of poppler because poppler substitutes the regular face for non-embedded bold base fonts on macOS.
-// usage: quartz_render in.pdf out-prefix dpi [aa]   -> out-prefix-001.pgm, ...   (built by lbp6030/render.py)
+// usage: quartz_render in.pdf out-prefix dpi [aa] [--pages first-last]   -> out-prefix-001.pgm, ...
+//        quartz_render --info in.pdf   -> one line per page: width height in points, as rendered (with /Rotate)
+// (built by lbp6030/render.py)
 import Foundation
 import CoreGraphics
 
@@ -9,20 +11,46 @@ func die(_ s: String) -> Never {
     exit(1)
 }
 
+func open(_ path: String) -> CGPDFDocument {
+    guard let doc = CGPDFDocument(URL(fileURLWithPath: path) as CFURL) else { die("cannot open PDF") }
+    if doc.isEncrypted && !doc.isUnlocked { die("PDF is encrypted") }
+    return doc
+}
+
+func size(_ page: CGPDFPage) -> (Double, Double) {
+    let box = page.getBoxRect(.cropBox)
+    let w = Double(box.width), h = Double(box.height)
+    return page.rotationAngle % 180 != 0 ? (h, w) : (w, h)
+}
+
 let args = CommandLine.arguments
-guard args.count >= 4 else { die("usage: quartz_render in.pdf out-prefix dpi [aa]") }
-let url = URL(fileURLWithPath: args[1]) as CFURL
+if args.count == 3 && args[1] == "--info" {
+    let doc = open(args[2])
+    var out = ""
+    for pn in stride(from: 1, through: doc.numberOfPages, by: 1) {
+        guard let page = doc.page(at: pn) else { die("cannot read page \(pn)") }
+        let (w, h) = size(page)
+        out += "\(w) \(h)\n"
+    }
+    print(out, terminator: "")
+    exit(0)
+}
+guard args.count >= 4 else { die("usage: quartz_render in.pdf out-prefix dpi [aa] [--pages first-last]") }
 let prefix = args[2]
 let dpi = Double(args[3]) ?? 600.0
-let aa = args.count > 4 && args[4] == "aa"
-guard let doc = CGPDFDocument(url) else { die("cannot open PDF") }
-if doc.isEncrypted && !doc.isUnlocked { die("PDF is encrypted") }
+let aa = args.dropFirst(4).contains("aa")
+let doc = open(args[1])
+var first = 1, last = max(1, doc.numberOfPages)
+if let i = args.firstIndex(of: "--pages"), i + 1 < args.count {
+    let r = args[i + 1].split(separator: "-").compactMap { Int($0) }
+    guard r.count == 2, r[0] >= 1, r[0] <= r[1] else { die("bad --pages") }
+    first = r[0]
+    last = min(r[1], last)
+}
 
-for pn in 1...max(1, doc.numberOfPages) {
+for pn in stride(from: first, through: last, by: 1) {
     guard let page = doc.page(at: pn) else { continue }
-    let box = page.getBoxRect(.cropBox)
-    var wpt = Double(box.width), hpt = Double(box.height)
-    if page.rotationAngle % 180 != 0 { swap(&wpt, &hpt) }
+    let (wpt, hpt) = size(page)
     let w = Int((wpt / 72.0 * dpi).rounded())
     let h = Int((hpt / 72.0 * dpi).rounded())
     guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,

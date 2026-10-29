@@ -1,4 +1,5 @@
 """Self-contained tests (no printer, no vendor software): python3 -m unittest discover tests"""
+import gzip
 import http.client
 import os
 import shutil
@@ -128,6 +129,18 @@ class Raster(unittest.TestCase):
         data = b"UNIRAST\x00" + struct.pack(">I", 1) + bytes(hdr) + bytes([255, 128] * 40)
         self.assertRaises(ValueError, render.read_urf, data)
 
+    def test_image_alpha_and_orientation(self):
+        """transparent areas print as paper; photos stored sideways are turned by their orientation tag"""
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            png, jpg = os.path.join(td, "a.png"), os.path.join(td, "b.jpg")
+            Image.new("RGBA", (40, 30), (0, 0, 0, 0)).save(png)
+            exif = Image.Exif()
+            exif[0x0112] = 6                                    # rotate 90 degrees clockwise to display
+            Image.new("L", (40, 30), 255).save(jpg, exif=exif)
+            self.assertEqual(render.read_image(png)[0][0].min(), 255)
+            self.assertEqual(render.read_image(jpg)[0][0].shape, (40, 30))
+
     def test_urf(self):
         g, body = self.sample()
         hdr = bytearray(32)
@@ -211,16 +224,20 @@ class Ipp(unittest.TestCase):
 
 
 class Server(unittest.TestCase):
-    def call(self, port, op, attrs, data=b"", job=()):
+    @staticmethod
+    def message(port, op, attrs, job=()):
         ops = [(ipp.CHARSET, "attributes-charset", ["utf-8"]), (ipp.LANGUAGE, "attributes-natural-language", ["en"]),
                (ipp.URI, "printer-uri", [f"ipp://localhost:{port}/ipp/print"])] + attrs
         body = ipp.response(1, op, [])[:8] + bytes([ipp.OPERATION]) + b"".join(ipp.encode_attr(*a) for a in ops)
         if job:
             body += bytes([ipp.JOB]) + b"".join(ipp.encode_attr(*a) for a in job)
-        body += bytes([ipp.END])
+        return body + bytes([ipp.END])
+
+    def call(self, port, op, attrs, data=b"", job=()):
         conn = http.client.HTTPConnection("localhost", port, timeout=10)
         try:
-            conn.request("POST", "/ipp/print", body + data, {"Content-Type": "application/ipp"})
+            conn.request("POST", "/ipp/print", self.message(port, op, attrs, job) + data,
+                         {"Content-Type": "application/ipp"})
             return ipp.Request(conn.getresponse().read())
         finally:
             conn.close()
@@ -319,6 +336,39 @@ class Server(unittest.TestCase):
                 _, parts = printjob.iter_jobs(path, td, "image/urf", copies=copies, collate=collate)
                 self.assertEqual([device.validate(p)[1]["sheets"] for p in parts], sheets)
 
+    def test_sheet_limit_without_page_count(self):
+        """raster without a page count is counted before anything is printed"""
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "doc.urf")
+            doc = self.urf(3)
+            with open(path, "wb") as f:
+                f.write(doc[:8] + struct.pack(">I", 0) + doc[12:])
+            self.assertEqual(printjob.iter_jobs(path, td, "image/urf", max_sheets=3)[0], 3)
+            self.assertRaises(ValueError, printjob.iter_jobs, path, td, "image/urf", max_sheets=2)
+
+    def test_cancel_during_last_part(self):
+        """a cancel accepted while the last part is sent ends the job canceled"""
+        up = dict(reachable=True, state="idle", errors=[], reasons=[], pages=10, toner_level=None, toner_max=None,
+                  toner_name=None)
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(device, "status", return_value=up), \
+                mock.patch.object(device, "send", lambda data, host, report: time.sleep(1)), \
+                mock.patch.object(device, "wait_printed", return_value=True):
+            printer = server.Printer("192.0.2.1", "test", 0)
+            self.addCleanup(shutil.rmtree, printer.spool, True)
+            httpd = server.make_server(0)
+            httpd.printer = printer
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            port = httpd.server_address[1]
+            try:
+                jid = self.call(port, 0x0002, [(ipp.MIME, "document-format", ["image/urf"])], self.urf()).get("job-id")
+                while printer.jobs[jid].impressions == 0:
+                    time.sleep(0.05)
+                self.assertEqual(self.call(port, 0x0008, [(ipp.INTEGER, "job-id", [jid])]).operation, ipp.OK)
+                self.assertEqual(self.wait(port, jid), server.CANCELED)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
     def test_cancel_between_parts(self):
         with tempfile.TemporaryDirectory() as td:
             printer = server.Printer("127.0.0.1", "test", 0, dry_run=td)
@@ -326,20 +376,20 @@ class Server(unittest.TestCase):
             path = os.path.join(td, "doc.urf")
             with open(path, "wb") as f:
                 f.write(self.urf(3))
-            job = types.SimpleNamespace(id=1, cancel=False, impressions=0, document=path)
+            job = types.SimpleNamespace(id=1, cancel=threading.Event(), impressions=0, document=path)
             _, parts = printjob.iter_jobs(path, td, "image/urf")
 
             def cancel_after_first():
                 for part in parts:
                     yield part
-                    job.cancel = True
+                    job.cancel.set()
             state, _ = printer._deliver(job, cancel_after_first())
             self.assertEqual((state, job.impressions), (server.CANCELED, 1))
 
     def wait(self, port, job_id):
         for _ in range(100):
             state = self.call(port, 0x0009, [(ipp.INTEGER, "job-id", [job_id])]).get("job-state")
-            if state in (server.COMPLETED, server.ABORTED):
+            if state in (server.COMPLETED, server.ABORTED, server.CANCELED):
                 return state
             time.sleep(0.2)
         return state
@@ -359,6 +409,114 @@ class Server(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+
+    def test_page_ranges_chunked_gzip(self):
+        """page-ranges selects pages; a chunked, gzip-compressed upload arrives intact"""
+        with tempfile.TemporaryDirectory() as td:
+            httpd, port = self.start(td)
+            try:
+                doc = self.urf(3)
+                body = self.message(port, 0x0002, [(ipp.MIME, "document-format", ["image/urf"]),
+                                                   (ipp.KEYWORD, "compression", ["gzip"])],
+                                    job=[(ipp.RANGE, "page-ranges", [(2, 3)])]) + gzip.compress(doc)
+                conn = http.client.HTTPConnection("localhost", port, timeout=10)
+                conn.request("POST", "/ipp/print", (body[i:i + 1000] for i in range(0, len(body), 1000)),
+                             {"Content-Type": "application/ipp", "Transfer-Encoding": "chunked"},
+                             encode_chunked=True)
+                job = ipp.Request(conn.getresponse().read())
+                conn.close()
+                self.assertEqual(job.operation, ipp.OK)
+                self.assertEqual(self.wait(port, job.get("job-id")), server.COMPLETED)
+                jobs = sorted(f for f in os.listdir(td) if f.endswith(".job"))
+                self.assertEqual([device.validate(read(os.path.join(td, f)))[1]["pages"] for f in jobs], [1, 1])
+                inputs = [f for f in os.listdir(td) if f.endswith(".input")]
+                self.assertEqual(read(os.path.join(td, inputs[0])), doc)
+                bad = self.call(port, 0x0004, [], job=[(ipp.RANGE, "page-ranges", [(3, 2)])])
+                self.assertEqual(bad.operation, ipp.ATTRIBUTES_NOT_SUPPORTED)
+                attrs = self.call(port, 0x0009, [(ipp.INTEGER, "job-id", [job.get("job-id")])])
+                self.assertEqual((attrs.get("job-impressions"), attrs.get("job-impressions-completed")), (2, 2))
+                self.assertTrue(attrs.get("job-uuid").startswith("urn:uuid:"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_http_checks(self):
+        """unknown Host names are refused (DNS rebinding); IPP responses are not cached; icons answer 304"""
+        with tempfile.TemporaryDirectory() as td:
+            httpd, port = self.start(td)
+            try:
+                def get(path, headers):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    try:
+                        conn.request("GET", path, headers=headers)
+                        r = conn.getresponse()
+                        return r.status, r.getheader("Last-Modified"), r.read()
+                    finally:
+                        conn.close()
+                self.assertEqual(get("/", {"Host": "attacker.example:8631"})[0], 400)
+                status, changed, png = get("/icon.png", {})
+                self.assertEqual((status, png[:4]), (200, b"\x89PNG"))
+                self.assertEqual(get("/icon.png", {"If-Modified-Since": changed})[:2], (304, changed))
+                conn = http.client.HTTPConnection("localhost", port, timeout=10)
+                conn.request("POST", "/ipp/print", self.message(port, 0x000B, []), {"Content-Type": "application/ipp"})
+                self.assertEqual(conn.getresponse().getheader("Cache-Control"), "no-cache")
+                conn.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        self.assertFalse(server.local_client("8.8.8.8", "192.168.1.2"))
+        self.assertTrue(server.local_client("::ffff:192.168.1.7", "::ffff:192.168.1.2"))
+        self.assertTrue(server.local_client("2001:db8:1:2::7", "2001:db8:1:2::1"))
+
+    def printer_and_job(self, td, pages=3):
+        printer = server.Printer("192.0.2.1", "test", 0)
+        self.addCleanup(shutil.rmtree, printer.spool, True)
+        path = os.path.join(td, "doc.urf")
+        with open(path, "wb") as f:
+            f.write(self.urf(pages))
+        job = types.SimpleNamespace(id=1, cancel=threading.Event(), impressions=0, document=path, message="",
+                                    counter_start=None)
+        return printer, job, printjob.iter_jobs(path, td, "image/urf")[1]
+
+    def test_waits_for_printer(self):
+        """a printer that is switched off when the job starts is waited for"""
+        start, sent = time.time(), []
+
+        def status(host):
+            up = time.time() - start > 1
+            return dict(reachable=up, state="idle", errors=[], reasons=[] if up else ["offline-report"],
+                        pages=10 if up else None, toner_level=None, toner_max=None, toner_name=None)
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(device, "status", status), \
+                mock.patch.object(device, "send", lambda data, host, report: sent.append(len(data))), \
+                mock.patch.object(device, "wait_printed", return_value=True):
+            printer, job, parts = self.printer_and_job(td)
+            state, _ = printer._deliver(job, parts)
+        self.assertEqual((state, len(sent), job.counter_start, job.impressions), (server.COMPLETED, 2, 10, 3))
+
+    def test_cancel_while_waiting(self):
+        off = dict(reachable=False, state="unreachable", errors=[], reasons=["offline-report"], pages=None,
+                   toner_level=None, toner_max=None, toner_name=None)
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(device, "status", return_value=off):
+            printer, job, parts = self.printer_and_job(td, pages=1)
+            threading.Timer(0.5, job.cancel.set).start()
+            start = time.time()
+            state, _ = printer._deliver(job, parts)
+        self.assertEqual(state, server.CANCELED)
+        self.assertLess(time.time() - start, 3)
+
+    def test_progress(self):
+        """job-impressions-completed and printer-state-message follow the page counter while printing"""
+        printer = server.Printer("192.0.2.1", "test", 0)
+        self.addCleanup(shutil.rmtree, printer.spool, True)
+        job = server.Job(1, ipp.Request(self.message(0, 0x0002, [])))
+        job.state, job.sheets, job.impressions, job.counter_start = server.PROCESSING, 40, 16, 100
+        printer.current = job
+        printer._set_status(dict(reachable=True, state="printing", errors=[], reasons=[], pages=112,
+                                 toner_level=90, toner_max=100, toner_name="Toner"))
+        attrs = dict((a[1], a[2]) for a in printer.job_attributes(job, "localhost"))
+        self.assertEqual((attrs["job-impressions"], attrs["job-impressions-completed"]), ([40], [12]))
+        self.assertEqual(printer.state_message(), "Printing (12 of 40 pages).")
 
 
 if __name__ == "__main__":

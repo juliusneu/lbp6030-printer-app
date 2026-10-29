@@ -2,6 +2,8 @@
 Bonjour, printing through printjob and device. Jobs run one at a time in a worker thread."""
 import concurrent.futures
 import html
+import io
+import ipaddress
 import os
 import queue
 import re
@@ -17,6 +19,7 @@ import threading
 import time
 import uuid
 import zlib
+from email.utils import formatdate, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import device, ipp, jobwriter, media, printjob, render
@@ -28,6 +31,10 @@ URF = "V1.4,W8,RS600,CP1,PQ3-4-5,MT1-2-3-4-5-6"
 MARGIN = 500                              # 5 mm, in 1/100 mm
 MAX_COPIES, MAX_SHEETS = 99, 100
 MAX_REQUEST = 1 << 30                     # request bodies and decompressed documents
+MAX_ATTRIBUTES = 1 << 20                  # the IPP attributes before the document
+MAX_CLIENTS = 32                          # connections served at a time
+PRINTER_WAIT = 3600                       # a job waits this long for a printer that is switched off or asleep
+SHARED = ipaddress.ip_network("100.64.0.0/10")   # carrier-grade NAT space, used by VPNs such as Tailscale
 JOB_TIMEOUT = 60                          # multiple-operation-time-out: a created job must get its document by then
 COMPRESSIONS = ("none", "gzip", "deflate")
 OPERATIONS = {0x0002: "Print-Job", 0x0004: "Validate-Job", 0x0005: "Create-Job", 0x0006: "Send-Document",
@@ -58,6 +65,41 @@ def bonjour_host():
     except (OSError, subprocess.SubprocessError):
         name = ""
     return (name or socket.gethostname().split(".")[0]) + ".local"
+
+
+def local_client(client, server):
+    """clients on this computer or the local network: loopback, link-local, private and unique-local addresses, the
+    shared 100.64/10 range (VPNs), and global IPv6 addresses in the /64 of the address they connected to"""
+    def plain(text):
+        ip = ipaddress.ip_address(text.split("%")[0])
+        return (ip.ipv4_mapped or ip) if ip.version == 6 else ip
+    ip, own = plain(client), plain(server)
+    if ip.is_loopback or ip.is_link_local or ip.is_private or (ip.version == 4 and ip in SHARED):
+        return True
+    return ip.version == own.version == 6 and \
+        ipaddress.ip_network(f"{ip}/64", strict=False) == ipaddress.ip_network(f"{own}/64", strict=False)
+
+
+def keep_awake():
+    """macOS: no idle sleep while a job prints or waits for the printer, as cupsd does; None elsewhere"""
+    if not shutil.which("caffeinate"):
+        return None
+    return subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+
+
+def inflate(src, dst, compression):
+    """gzip or deflate stream -> file, refusing more than MAX_REQUEST bytes"""
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS if compression == "gzip" else -zlib.MAX_WBITS)
+    total = 0
+    while not d.eof:
+        chunk = d.unconsumed_tail or src.read(1 << 16)
+        if not chunk:
+            raise ValueError("truncated")
+        out = d.decompress(chunk, 1 << 20)
+        total += len(out)
+        if total > MAX_REQUEST:
+            raise ValueError("larger than 1 GB")
+        dst.write(out)
 
 
 def log(msg):
@@ -101,8 +143,10 @@ class Job:
         self.format = request.get("document-format", "application/octet-stream")
         self.state, self.reasons, self.message = PENDING, ["job-incoming"], ""
         self.created, self.processing, self.completed = time.time(), None, None
-        self.impressions = 0
-        self.document, self.queued, self.cancel = None, False, False
+        self.uuid = uuid.uuid4()
+        self.sheets = None                        # expected, where the page count is known before printing
+        self.impressions, self.printed, self.counter_start = 0, None, None   # sent; printed per the page counter
+        self.document, self.queued, self.cancel = None, False, threading.Event()
 
     def value(self, name, default=None):
         tag_values = self.attrs.get(name)
@@ -113,7 +157,7 @@ class Printer:
     def __init__(self, host, name="LBP6030w", port=8631, dry_run=None, spool=None):
         self.host, self.name, self.port, self.dry_run = host, name, port, dry_run
         self.spool = spool or tempfile.mkdtemp(prefix="lbp6030-")
-        local = bonjour_host()
+        self.local = local = bonjour_host()
         # stable across restarts and network changes: clients keep the UUID in their queue's address
         self.uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"lbp6030-printer-app:{local}:{name}"))
         # links clients open themselves (web page, icons): by Bonjour name, since the address a client connected to
@@ -121,7 +165,7 @@ class Printer:
         self.web = f"http://{local}:{port}"
         # PDF where the Quartz renderer exists (macOS): clients then send the document itself instead of pixels
         self.formats = FORMATS + (["application/pdf"] if render.quartz_binary() else [])
-        self.started = time.time()
+        self.started = self.state_time = time.time()
         self.jobs, self.next_id, self.lock = {}, 1, threading.Lock()
         self.queue = queue.Queue()
         self.status = {"reachable": True, "reasons": [], "toner_level": None, "toner_name": None}
@@ -132,11 +176,18 @@ class Printer:
     # --- IPP ------------------------------------------------------------------------------------------------------
 
     def handle(self, body, host):
+        """one IPP request (bytes or a binary file) -> response bytes; a document after the attributes is copied
+        from the file to the spool, never loaded into memory"""
+        if isinstance(body, (bytes, bytearray)):
+            body = io.BytesIO(body)
         try:
-            req = ipp.Request(body)
+            req = ipp.Request(body.read(MAX_ATTRIBUTES))
         except ValueError as e:
             log(f"bad IPP request: {e}")
             return ipp.response(0, ipp.BAD_REQUEST, [], message=str(e))
+        req.data_size = body.seek(0, io.SEEK_END) - req.offset
+        body.seek(req.offset)
+        req.document = body
         reply = lambda status, groups=(), message=None: ipp.response(  # noqa: E731
             req.request_id, status, groups, version=req.version if req.version[0] in (1, 2) else (2, 0),
             message=message)
@@ -172,6 +223,12 @@ class Printer:
                 return reply(ipp.ATTRIBUTES_NOT_SUPPORTED,
                              [(ipp.UNSUPPORTED, [(ipp.INTEGER, "copies", [copies if isinstance(copies, int) else 0])])],
                              message=f"copies must be 1 to {MAX_COPIES}.")
+            ranges = req.values("page-ranges")
+            if any(not (isinstance(r, tuple) and 1 <= r[0] <= r[1]) for r in ranges):
+                return reply(ipp.ATTRIBUTES_NOT_SUPPORTED,
+                             [(ipp.UNSUPPORTED, [(ipp.RANGE, "page-ranges",
+                                                  [r if isinstance(r, tuple) else (0, 0) for r in ranges])])],
+                             message="Bad page-ranges.")
             bad = self._check_compression(req, reply)
             if bad:
                 return bad
@@ -200,9 +257,9 @@ class Printer:
                 bad = self._check_compression(req, reply)
                 if bad:
                     return bad
-                if job.state != PENDING or job.queued or (job.document is not None and req.data):
+                if job.state != PENDING or job.queued or (job.document is not None and req.data_size):
                     return reply(ipp.NOT_POSSIBLE, message="Job is not accepting documents (one document per job).")
-                if job.document is None and (req.data or last):
+                if job.document is None and (req.data_size or last):
                     error = self._add_document(job, req, last)
                     if error:
                         return reply(ipp.COMPRESSION_ERROR,
@@ -261,7 +318,8 @@ class Printer:
         if job.state == PENDING:
             self._finish(job, CANCELED, "job-canceled-by-user")
         elif job.state == PROCESSING:
-            job.cancel, job.reasons = True, ["processing-to-stop-point"]
+            job.cancel.set()
+            job.reasons = ["processing-to-stop-point"]
         else:
             return False
         return True
@@ -272,22 +330,20 @@ class Printer:
 
     def _add_document(self, job, req, last):
         """store the document; bad compressed data aborts the job and returns an error message"""
-        data = req.data
         compression = req.get("compression", "none")
-        if compression in ("gzip", "deflate"):
-            try:
-                d = zlib.decompressobj(16 + zlib.MAX_WBITS if compression == "gzip" else -zlib.MAX_WBITS)
-                data = d.decompress(data, MAX_REQUEST)
-                if d.unconsumed_tail or not d.eof:
-                    raise ValueError("truncated, or larger than 1 GB")
-            except (zlib.error, ValueError) as e:
-                self._finish(job, ABORTED, "compression-error", f"Bad {compression} data: {e}")
-                return f"Bad {compression} data."
-        job.format = req.get("document-format", job.format)
         os.makedirs(self.spool, exist_ok=True)         # macOS may clean up old temporary folders
         path = os.path.join(self.spool, f"job-{job.id}.data")
-        with open(path, "wb") as f:
-            f.write(data)
+        try:
+            with open(path, "wb") as f:
+                if compression in ("gzip", "deflate"):
+                    inflate(req.document, f, compression)
+                else:
+                    shutil.copyfileobj(req.document, f, 1 << 16)
+        except (zlib.error, ValueError) as e:
+            os.remove(path)
+            self._finish(job, ABORTED, "compression-error", f"Bad {compression} data: {e}")
+            return f"Bad {compression} data."
+        job.format = req.get("document-format", job.format)
         job.document = path
         if last:
             self._queue(job)
@@ -320,8 +376,8 @@ class Printer:
             (ipp.DATETIME, "printer-current-time", [ipp_time(now)]),
             (ipp.DATETIME, "printer-config-change-date-time", [ipp_time(self.started)]),
             (ipp.INTEGER, "printer-config-change-time", [1]),
-            (ipp.DATETIME, "printer-state-change-date-time", [ipp_time(self.started)]),
-            (ipp.INTEGER, "printer-state-change-time", [1]),
+            (ipp.DATETIME, "printer-state-change-date-time", [ipp_time(self.state_time)]),
+            (ipp.INTEGER, "printer-state-change-time", [int(self.state_time - self.started) + 1]),
             (ipp.BOOLEAN, "preferred-attributes-supported", [False]),
             (ipp.KEYWORD, "printer-get-attributes-supported", ["document-format"]),
             (ipp.TEXT, "printer-make-and-model", [MAKE_AND_MODEL]),
@@ -331,7 +387,7 @@ class Printer:
             (ipp.URI, "printer-icons", [f"{self.web}/{n}" for n in ICONS]),
             (ipp.ENUM, "printer-state", [4 if busy else 3]),
             (ipp.KEYWORD, "printer-state-reasons", reasons),
-            (ipp.TEXT, "printer-state-message", ["Printing." if busy else "Idle."]),
+            (ipp.TEXT, "printer-state-message", [self.state_message()]),
             (ipp.BOOLEAN, "printer-is-accepting-jobs", [True]),
             (ipp.INTEGER, "queued-job-count", [self.queue.qsize() + (1 if busy else 0)]),
             (ipp.INTEGER, "printer-up-time", [int(now - self.started) + 1]),
@@ -353,7 +409,8 @@ class Printer:
             (ipp.BOOLEAN, "job-ids-supported", [True]),
             (ipp.KEYWORD, "job-creation-attributes-supported",
              ["copies", "media", "media-col", "media-type", "multiple-document-handling", "print-quality",
-              "print-scaling", "sides", "print-color-mode", "printer-resolution", "orientation-requested"]),
+              "print-scaling", "sides", "print-color-mode", "printer-resolution", "orientation-requested",
+              "page-ranges"]),
             (ipp.KEYWORD, "media-supported", MEDIA),
             (ipp.KEYWORD, "media-default", ["iso_a4_210x297mm"]),
             (ipp.KEYWORD, "media-ready", ["iso_a4_210x297mm"]),
@@ -370,7 +427,9 @@ class Printer:
             (ipp.KEYWORD, "media-type-default", ["stationery"]),
         ] + [(ipp.INTEGER, f"media-{side}-margin-supported", [MARGIN]) for side in ("bottom", "left", "right", "top")]
         if "application/pdf" in self.formats:
-            a.append((ipp.KEYWORD, "pdf-versions-supported", PDF_VERSIONS))
+            a += [(ipp.KEYWORD, "pdf-versions-supported", PDF_VERSIONS),
+                  (ipp.INTEGER, "document-password-supported", [0])]
+        a.append((ipp.BOOLEAN, "page-ranges-supported", [True]))
         a += [
             (ipp.INTEGER, "copies-default", [1]),
             (ipp.RANGE, "copies-supported", [(1, 99)]),
@@ -436,12 +495,45 @@ class Printer:
             (ipp.NAME, "job-originating-user-name", [job.user]),
             (ipp.URI, "job-printer-uri", [f"ipp://{uri_host}/ipp/print"]),
             (ipp.INTEGER, "job-printer-up-time", [int(time.time() - start) + 1]),
+            (ipp.URI, "job-uuid", [f"urn:uuid:{job.uuid}"]),
             (ipp.INTEGER, "time-at-creation", [int(job.created - start) + 1]),
-            (ipp.INTEGER, "job-impressions-completed", [job.impressions if job.state == COMPLETED else 0]),
         ]
-        for name, t in (("time-at-processing", job.processing), ("time-at-completed", job.completed)):
-            a.append((ipp.INTEGER, name, [int(t - start) + 1]) if t else (ipp.NO_VALUE, name, [None]))
+        total = job.sheets if job.sheets is not None else (job.impressions if job.state == COMPLETED else None)
+        done = job.printed if job.printed is not None else (job.impressions if job.state == COMPLETED else 0)
+        for name in ("job-impressions", "job-media-sheets"):         # one-sided: one impression per sheet
+            a.append((ipp.INTEGER, name, [total]) if total is not None else (ipp.NO_VALUE, name, [None]))
+        a += [(ipp.INTEGER, "job-impressions-completed", [done]), (ipp.INTEGER, "job-media-sheets-completed", [done])]
+        for name, t in (("creation", job.created), ("processing", job.processing), ("completed", job.completed)):
+            if name != "creation":
+                a.append((ipp.INTEGER, f"time-at-{name}", [int(t - start) + 1]) if t else
+                         (ipp.NO_VALUE, f"time-at-{name}", [None]))
+            a.append((ipp.DATETIME, f"date-time-at-{name}", [ipp_time(t)]) if t else
+                     (ipp.NO_VALUE, f"date-time-at-{name}", [None]))
         return a
+
+    def state_message(self):
+        job, reasons = self.current, ", ".join(REASONS.get(r, r) for r in self.status["reasons"])
+        if job is None:
+            return (reasons or "Idle") + "."
+        progress = f" ({job.printed or 0} of {job.sheets} pages)" if job.sheets else ""
+        return f"Printing{progress}" + (f"; {reasons}" if reasons else "") + "."
+
+    def allowed_host(self, host):
+        """Host header check against DNS rebinding: an address, localhost or one of this computer's names"""
+        if not host:
+            return True
+        if host.startswith("["):
+            name = host[1:].split("]")[0]
+        else:
+            name = host if host.count(":") > 1 else host.split(":")[0]
+        name = name.rstrip(".").lower()
+        try:
+            ipaddress.ip_address(name.split("%")[0])
+            return True
+        except ValueError:
+            pass
+        names = {"localhost", self.local.lower(), socket.gethostname().lower()}
+        return name in names | {n.split(".")[0] for n in names} | {n.split(".")[0] + ".local" for n in names}
 
     # --- jobs and printer status ----------------------------------------------------------------------------------
 
@@ -452,20 +544,27 @@ class Printer:
                 start = job.state == PENDING
                 if start:
                     job.state, job.reasons, job.processing = PROCESSING, ["job-printing"], time.time()
-                    self.current = job
+                    self.current, self.state_time = job, time.time()
             if not start:
                 self._remove_document(job)
                 continue
+            awake = None if self.dry_run else keep_awake()
             try:
                 state, message = self._print(job)
             except Exception as e:  # noqa: BLE001
                 state, message = ABORTED, f"Error: {e}"
-            job.state, job.message = state, message
-            job.reasons = [{COMPLETED: "job-completed-successfully", CANCELED: "job-canceled-by-user"}.get(
-                state, "aborted-by-system")]
-            job.completed = time.time()
+            finally:
+                if awake:
+                    awake.terminate()
+                    awake.wait()
+            if state == COMPLETED and job.cancel.is_set():     # canceled once nothing was left to stop
+                state, message = CANCELED, "Canceled; the sheets already sent were printed."
+            reason = {COMPLETED: "job-completed-successfully", CANCELED: "job-canceled-by-user"}.get(
+                state, "aborted-by-system")
+            with self.lock:
+                job.state, job.reasons, job.message, job.completed = state, [reason], message, time.time()
+                self.current, self.state_time = None, time.time()
             log(f"job {job.id} '{job.name}': {JOB_STATES[job.state]} {job.message}")
-            self.current = None
             self._remove_document(job)
 
     @staticmethod
@@ -487,56 +586,105 @@ class Printer:
         toner_save = job.value("print-quality") == 3
         fit = job.value("print-scaling", "auto") != "none"
         log(f"job {job.id}: {job.format} on {paper} ({mtype}), copies {copies}{'' if collate else ' uncollated'}")
+        ranges = [tuple(r) for r in job.attrs.get("page-ranges", (0, []))[1]] or None
         with tempfile.TemporaryDirectory() as td:
-            _, parts = printjob.iter_jobs(job.document, td, job.format, paper, mtype, copies, collate, toner_save,
-                                          job_name=job.name, user=job.user, fit=fit, max_sheets=MAX_SHEETS)
+            count, parts = printjob.iter_jobs(job.document, td, job.format, paper, mtype, copies, collate, toner_save,
+                                              job_name=job.name, user=job.user, fit=fit, max_sheets=MAX_SHEETS,
+                                              page_ranges=ranges)
+            job.sheets = count * copies
             return self._deliver(job, parts)
 
     def _deliver(self, job, parts):
+        """sends the parts, then waits for the page counter. A job that ends early still waits for the sheets it
+        sent, so that the next job counts its sheets from after them."""
+        try:
+            state, message = self._send_parts(job, parts)
+        except Exception:
+            self._count_printed(job, early=True)
+            raise
+        if self.dry_run:
+            return state, message
+        if state != COMPLETED or job.cancel.is_set():
+            self._count_printed(job, early=True)
+            return state, message
+        if job.counter_start is None:
+            return COMPLETED, "Sent; the printer reports no page counter, so printing is not confirmed."
+        if self._count_printed(job):
+            return COMPLETED, ""
+        return ABORTED, "Timed out waiting for the printer."
+
+    def _count_printed(self, job, early=False):
+        """True once the page counter shows the sheets sent; waits up to 30 minutes, after an early end only about
+        as long as those sheets take to print"""
+        if self.dry_run or not job.impressions or job.counter_start is None:
+            return False
+        return device.wait_printed(self.host, job.counter_start, job.impressions, self._set_status,
+                                   timeout=60 + 10 * job.impressions if early else 1800)
+
+    def _send_parts(self, job, parts):
         """each part (a complete printer job) is sent while the next is encoded"""
-        stamp, st, sending, n = time.strftime("%Y%m%d-%H%M%S"), None, None, 0
+        stamp, sending, n, checked = time.strftime("%Y%m%d-%H%M%S"), None, 0, {}
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
-            for data in parts:
-                problems, info = device.validate(data, MAX_SHEETS)
-                if problems:
-                    return ABORTED, "Job failed validation: " + "; ".join(problems)
+            try:
+                for data in parts:
+                    if data not in checked:                   # collated copies send the same parts again
+                        checked[data] = device.validate(data, MAX_SHEETS)
+                    problems, info = checked[data]
+                    if problems:
+                        return ABORTED, "Job failed validation: " + "; ".join(problems)
+                    if sending:
+                        sending.result()
+                    if job.cancel.is_set():
+                        return CANCELED, f"Canceled after {job.impressions} sheet(s) were sent."
+                    n += 1
+                    if self.dry_run:
+                        os.makedirs(self.dry_run, exist_ok=True)
+                        with open(os.path.join(self.dry_run, f"{stamp}-job{job.id}-{n:03d}.job"), "wb") as f:
+                            f.write(data)
+                    else:
+                        st = self._wait_for_printer(job)
+                        if job.cancel.is_set():
+                            return CANCELED, f"Canceled after {job.impressions} sheet(s) were sent."
+                        if not st["reachable"]:
+                            return ABORTED, f"Printer {self.host} did not answer for {PRINTER_WAIT // 60} minutes."
+                        if n == 1:
+                            job.counter_start = st["pages"]
+                        sending = pool.submit(device.send, data, self.host, report=self._set_status)
+                    job.impressions += info["sheets"]
+                    log(f"job {job.id}: part {n}, {info['sheets']} sheet(s)")
                 if sending:
                     sending.result()
-                if job.cancel:
-                    return CANCELED, f"Canceled after {job.impressions} sheet(s) were sent."
-                n += 1
-                if self.dry_run:
-                    os.makedirs(self.dry_run, exist_ok=True)
-                    with open(os.path.join(self.dry_run, f"{stamp}-job{job.id}-{n}.job"), "wb") as f:
-                        f.write(data)
-                else:
-                    if st is None:
-                        st = self._refresh()
-                        for _ in range(15):               # give a printer waking from sleep a moment
-                            if st["reachable"]:
-                                break
-                            time.sleep(2)
-                            st = self._refresh()
-                        if not st["reachable"]:
-                            return ABORTED, f"Printer {self.host} is not reachable (switched off?)"
-                    sending = pool.submit(device.send, data, self.host, report=self._set_status)
-                job.impressions += info["sheets"]
-                log(f"job {job.id}: part {n}, {info['sheets']} sheet(s)")
-            if sending:
-                sending.result()
+            except Exception:
+                if sending is not None and sending.exception() is not None:
+                    log(f"job {job.id}: sending also failed: {sending.exception()}")
+                raise
         if self.dry_run:
             shutil.copy(job.document, os.path.join(self.dry_run, f"{stamp}-job{job.id}.input"))
             return COMPLETED, f"Dry run: {job.impressions} sheet(s) in {n} part(s) written, nothing printed."
-        if st["pages"] is None:
-            return COMPLETED, "Sent; the printer reports no page counter, so printing is not confirmed."
-        if device.wait_printed(self.host, st["pages"], job.impressions, self._set_status, timeout=1800):
-            return COMPLETED, ""
-        return ABORTED, "Timed out waiting for the printer."
+        return COMPLETED, ""
+
+    def _wait_for_printer(self, job):
+        """printer status once it answers: a printer that is switched off or asleep is waited for up to
+        PRINTER_WAIT seconds, as CUPS and PAPPL do, until the job is canceled"""
+        end, delay = time.time() + PRINTER_WAIT, 2
+        st = self._refresh()
+        while not st["reachable"] and time.time() < end:
+            job.message = "Waiting for the printer (switched off?)."
+            if job.cancel.wait(delay):
+                break
+            delay = min(2 * delay, 30)
+            st = self._refresh()
+        job.message = ""
+        return st
 
     def _set_status(self, st):
         if st["reasons"] != self.status.get("reasons"):
             log(f"printer: {', '.join(st['reasons']) or 'ok'}")
+            self.state_time = time.time()
         self.status = st
+        job = self.current
+        if job is not None and job.counter_start is not None and st.get("pages") is not None:
+            job.printed = max(0, min(job.impressions, st["pages"] - job.counter_start))
 
     def _refresh(self):
         st = device.status(self.host)
@@ -556,7 +704,7 @@ class Printer:
             time.sleep(5)
             self._expire_jobs()
             tick += 1
-            if tick % 6 == 1 and self.current is None:      # printer status every 30 s while idle
+            if self.current is not None or tick % 6 == 1:  # printer status every 5 s while printing, 30 s idle
                 try:
                     self._refresh()
                 except Exception as e:  # noqa: BLE001
@@ -587,13 +735,8 @@ ul { list-style: none; padding: 0; } li { padding: 0.6rem 0; border-top: 1px sol
 def status_page(p):
     """small status page (printer-more-info / adminurl): state, toner, recent jobs"""
     st = p.status
-    if p.current is not None:
-        state, cls = "Printing", "ok"
-    elif st["reasons"]:
-        state = ", ".join(REASONS.get(r, r) for r in st["reasons"])
-        cls = "warn" if all(r.endswith("-warning") for r in st["reasons"]) else "err"
-    else:
-        state, cls = "Ready", "ok"
+    state = p.state_message().rstrip(".").replace("Idle", "Ready")
+    cls = "ok" if not st["reasons"] else "warn" if all(r.endswith("-warning") for r in st["reasons"]) else "err"
     toner = ""
     if st.get("toner_level") is not None:
         level = max(0, min(100, st["toner_level"]))
@@ -621,48 +764,97 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _body(self):
-        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            data = bytearray()
-            while True:
-                size = int(self.rfile.readline(1024).split(b";")[0].strip() or b"0", 16)
-                if size == 0:
-                    while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):
-                        pass
-                    return bytes(data)
-                data += self.rfile.read(size)
-                self.rfile.readline(1024)
-                if len(data) > MAX_REQUEST:
-                    raise ValueError("request too large")
-        length = int(self.headers.get("Content-Length") or 0)
-        if not 0 <= length <= MAX_REQUEST:
-            raise ValueError("bad Content-Length")
-        return self.rfile.read(length)
+        """the request body in a temporary file (documents can be large)"""
+        os.makedirs(self.server.printer.spool, exist_ok=True)
+        f = tempfile.SpooledTemporaryFile(1 << 20, dir=self.server.printer.spool)
+        try:
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                total = 0
+                while True:
+                    size = int(self.rfile.readline(1024).split(b";")[0].strip() or b"0", 16)
+                    if size < 0:
+                        raise ValueError("bad chunk size")
+                    if size == 0:
+                        while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):
+                            pass
+                        break
+                    total += size
+                    if total > MAX_REQUEST:
+                        raise ValueError("request too large")
+                    self._copy(f, size)
+                    self.rfile.readline(1024)
+            else:
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= length <= MAX_REQUEST:
+                    raise ValueError("bad Content-Length")
+                self._copy(f, length)
+            f.seek(0)
+            return f
+        except BaseException:
+            f.close()
+            raise
 
-    def _send(self, code, ctype, body):
+    def _copy(self, f, n):
+        while n > 0:
+            chunk = self.rfile.read(min(n, 1 << 16))
+            if not chunk:
+                raise ValueError("request cut short")
+            f.write(chunk)
+            n -= len(chunk)
+
+    def _send(self, code, ctype, body, headers=()):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
+    def _host_ok(self):
+        if self.server.printer.allowed_host(self.headers.get("Host")):
+            return True
+        log(f"refused Host {self.headers.get('Host')!r} from {self.client_address[0]}")
+        self.close_connection = True
+        self._send(400, "text/plain", b"unknown host name\n")
+        return False
+
     def do_POST(self):
+        if not self._host_ok():
+            return
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/ipp":
+            self.close_connection = True
+            return self._send(400, "text/plain", b"expected application/ipp\n")
         try:
             body = self._body()
         except ValueError as e:
             self.close_connection = True
             return self._send(400, "text/plain", f"bad request: {e}\n".encode())
-        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/ipp":
-            return self._send(400, "text/plain", b"expected application/ipp\n")
-        self._send(200, "application/ipp", self.server.printer.handle(body, self.headers.get("Host")))
+        with body:
+            response = self.server.printer.handle(body, self.headers.get("Host"))
+        self._send(200, "application/ipp", response, [("Cache-Control", "no-cache")])
 
     def do_GET(self):
         log(f"GET {self.path} from {self.client_address[0]}")
+        if not self._host_ok():
+            return
         name = self.path.split("?")[0].lstrip("/")
         if name in ("favicon.ico", "apple-touch-icon.png"):
             name = "icon-sm.png" if name == "favicon.ico" else "icon.png"
         if name in ICONS:
-            with open(os.path.join(ICON_DIR, ICONS[name]), "rb") as f:
-                return self._send(200, "image/png", f.read())
+            path = os.path.join(ICON_DIR, ICONS[name])
+            changed = formatdate(int(os.path.getmtime(path)), usegmt=True)
+            try:
+                since = parsedate_to_datetime(self.headers.get("If-Modified-Since", "")).timestamp()
+            except (TypeError, ValueError, IndexError):
+                since = None
+            if since is not None and since >= int(os.path.getmtime(path)):
+                self.send_response(304)
+                self.send_header("Last-Modified", changed)
+                self.end_headers()
+                return None
+            with open(path, "rb") as f:
+                return self._send(200, "image/png", f.read(), [("Last-Modified", changed)])
         if name not in ("", "index.html"):
             return self._send(404, "text/plain", b"not found\n")
         self._send(200, "text/html; charset=utf-8", status_page(self.server.printer).encode())
@@ -672,6 +864,39 @@ class Server(ThreadingHTTPServer):
     address_family = socket.AF_INET6
     daemon_threads = True
     allow_reuse_address = True
+
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(MAX_CLIENTS)
+        super().__init__(*args, **kwargs)
+
+    def verify_request(self, request, client_address):
+        try:
+            ok = local_client(client_address[0], request.getsockname()[0])
+        except (ValueError, OSError):
+            ok = False
+        if not ok:
+            log(f"refused {client_address[0]}: not on the local network")
+        return ok
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, socket.timeout)):   # not a client going away
+            super().handle_error(request, client_address)
 
     def server_bind(self):
         self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)

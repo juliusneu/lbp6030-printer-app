@@ -1,6 +1,7 @@
 """Input pages -> 8-bit gray pages at 600x600 dpi (255 = white): PDF (macOS Quartz, poppler as fallback), PWG
 Raster and Apple Raster (URF) as sent by AirPrint / IPP Everywhere clients, and JPEG/PNG."""
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -102,22 +103,66 @@ def render_pdf_gray(pdf, tmpdir, renderer="auto", dpi=600.0):
     return [read_pgm(f) for f in render_pdf_files(pdf, tmpdir, renderer, dpi)]
 
 
-def iter_pdf(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True):
-    """Render, rotate and shrink to fit if a page is larger than the paper (never enlarge). The pages are read
-    one at a time. Returns (page count, page generator, scale)."""
-    files = render_pdf_files(pdf, tmpdir, renderer)
-    sizes = []
-    for w, h in map(pgm_size, files):
+def selected(number, page_ranges):
+    """page-ranges (IPP): [(first, last)], 1-based; None selects every page"""
+    return page_ranges is None or any(lo <= number <= hi for lo, hi in page_ranges)
+
+
+def _renderer(renderer):
+    return ("quartz" if quartz_binary() else "gray") if renderer == "auto" else renderer
+
+
+def pdf_page_sizes(pdf, renderer="auto"):
+    """[(width, height)] in points per page, as rendered (with /Rotate), without rendering anything"""
+    if _renderer(renderer) == "quartz":
+        out = subprocess.run([quartz_binary(), "--info", pdf], check=True, capture_output=True, text=True).stdout
+        return [tuple(map(float, line.split())) for line in out.splitlines() if line.strip()]
+    out = subprocess.run(["pdfinfo", "-f", "1", "-l", "1000000", pdf], check=True, capture_output=True,
+                         text=True).stdout
+    sizes, turned = {}, {}
+    for line in out.splitlines():
+        m = re.match(r"Page\s+(\d+) size:\s+([\d.]+) x ([\d.]+)", line)
+        if m:
+            sizes[int(m[1])] = (float(m[2]), float(m[3]))
+        m = re.match(r"Page\s+(\d+) rot:\s+(\d+)", line)
+        if m:
+            turned[int(m[1])] = int(m[2]) % 180 != 0
+    return [sizes[n][::-1] if turned.get(n) else sizes[n] for n in sorted(sizes)]
+
+
+def render_pdf_page(pdf, tmpdir, renderer, number, dpi=600.0):
+    """one page (1-based) as an 8-bit gray array; its PGM file is removed once read"""
+    prefix = os.path.join(tmpdir, "page")
+    if _renderer(renderer) == "quartz":
+        subprocess.run([quartz_binary(), pdf, prefix, f"{dpi:.4f}", "--pages", f"{number}-{number}"], check=True)
+    else:
+        subprocess.run(["pdftoppm", "-f", str(number), "-l", str(number), "-r", f"{dpi:.4f}", "-gray", "-aa", "no",
+                        "-aaVector", "no", pdf, prefix], check=True)
+    files = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.startswith("page") and f.endswith(".pgm")]
+    if len(files) != 1:
+        raise ValueError(f"page {number} did not render")
+    try:
+        return read_pgm(files[0])
+    finally:
+        os.remove(files[0])
+
+
+def iter_pdf(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True, page_ranges=None):
+    """Render, rotate and shrink to fit if a page is larger than the paper (never enlarge). Page sizes come first,
+    so the count is known before anything is rendered; each page is rendered when the generator gets to it.
+    Returns (page count, page generator, scale)."""
+    sizes = pdf_page_sizes(pdf, renderer)
+    numbers = [n for n in range(1, len(sizes) + 1) if selected(n, page_ranges)]
+    pixels = []
+    for n in numbers:
+        w, h = (int(round(v / 72.0 * 600.0)) for v in sizes[n - 1])
         turn = rotate in ("ccw", "cw") or (rotate == "auto" and w > h)
-        sizes.append((h, w) if turn else (w, h))
-    scale = min([1.0] + [min(paper_w / w, paper_h / h) for w, h in sizes])
+        pixels.append((h, w) if turn else (w, h))
+    scale = min([1.0] + [min(paper_w / w, paper_h / h) for w, h in pixels])
     if not fit or scale >= 0.99:
         scale = 1.0
-    else:
-        sub = os.path.join(tmpdir, "fit")
-        os.makedirs(sub, exist_ok=True)
-        files = render_pdf_files(pdf, sub, renderer, dpi=600.0 * scale * 0.999)
-    return len(files), (orient(read_pgm(f), rotate) for f in files), scale
+    dpi = 600.0 if scale == 1.0 else 600.0 * scale * 0.999
+    return len(numbers), (orient(render_pdf_page(pdf, tmpdir, renderer, n, dpi), rotate) for n in numbers), scale
 
 
 def render_pdf_fit(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True):
@@ -232,11 +277,14 @@ def read_urf(data):
 
 def read_image(path):
     """JPEG/PNG -> one gray page; its own pixel size is kept (scaled to the paper later)"""
-    from PIL import Image
+    from PIL import Image, ImageOps
     im = Image.open(path)
     _check_size(*im.size)
-    im = im.convert("L")
     dpi = im.info.get("dpi", (0, 0))[0] or 300
+    im = ImageOps.exif_transpose(im)              # photos stored sideways with an orientation tag
+    if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+        im = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im.convert("RGBA"))   # transparent = paper
+    im = im.convert("L")
     return [(np.asarray(im, dtype=np.uint8).copy(), dpi, dpi)]
 
 
@@ -277,26 +325,38 @@ def fit_to_paper(gray, paper_w, paper_h, rotate="auto", fit=True):
     return np.asarray(Image.fromarray(g).resize(size, Image.LANCZOS), dtype=np.uint8), True
 
 
-def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto", rotate="auto", fit=True):
-    """any supported input -> (page count or None if unknown, generator of 8-bit gray pages at the paper size,
-    600x600 dpi). Pages are produced one at a time."""
+def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto", rotate="auto", fit=True,
+                  page_ranges=None, max_pages=None):
+    """any supported input -> (page count, generator of 8-bit gray pages at the paper size, 600x600 dpi). Pages are
+    produced one at a time; page_ranges ([(first, last)], 1-based) selects pages. Raster without a page count is
+    counted first, up to just over max_pages."""
     with open(path, "rb") as f:
         head = f.read(8)
     ct = (content_type or "").split(";")[0].strip().lower()
     if ct in ("application/pdf", "application/octet-stream", "") and head[:5] == b"%PDF-":
-        count, pages, scale = iter_pdf(path, tmpdir, renderer, paper_w, paper_h, rotate, fit=fit)
+        count, pages, scale = iter_pdf(path, tmpdir, renderer, paper_w, paper_h, rotate, fit, page_ranges)
         return count, (fit_gray(p, paper_w, paper_h, centre=scale < 1.0) for p in pages)
     raster = head[:4] == b"RaS2" or head == b"UNIRAST\x00"
     if raster:
         with open(path, "rb") as f:
             data = f.read()
+        reader = iter_pwg if head[:4] == b"RaS2" else iter_urf
         count = struct.unpack(">I", data[8:12])[0] or None if head == b"UNIRAST\x00" else None
-        raw = iter_pwg(data) if head[:4] == b"RaS2" else iter_urf(data)
+        if count is None:
+            count = 0
+            for _ in reader(data):
+                count += 1
+                if max_pages is not None and count > max_pages:
+                    break
+        raw = reader(data)
     else:
         count, raw = 1, read_image(path)
+    count = sum(1 for n in range(1, count + 1) if selected(n, page_ranges))
 
     def pages():
-        for gray, xdpi, ydpi in raw:
+        for n, (gray, xdpi, ydpi) in enumerate(raw, 1):
+            if not selected(n, page_ranges):
+                continue
             g = to_600(gray, xdpi, ydpi)
             if raster:
                 g = snap_antialiasing(g)
