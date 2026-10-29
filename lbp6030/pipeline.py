@@ -28,22 +28,35 @@ def pack2(vals, ls):
 def encode_page(raster, ls, param=jobwriter.PARAM_4BPP, max_stream=MAX_BAND_STREAM, chunk=256):
     """(rows, ls) raster bytes -> band records (y, height, stream, last)"""
     enc = bandcodec.BandEncoder(param)
+    heights = jobwriter.band_heights(raster.shape[0], ls, chunk=chunk)
+    todo, y = [], 0                        # (y, height, last) of the bands to encode, the next one last
+    for i, h in enumerate(heights):
+        todo.insert(0, (y, h, i == len(heights) - 1))
+        y += h
     recs = []
-
-    def emit(y, h, last):
+    while todo:
+        y, h, last = todo.pop()
         stream = enc.encode(raster[y:y + h].tobytes(), ls, h, last)
         if len(stream) > max_stream and h > 1:
-            emit(y, h // 2, False)
-            emit(y + h // 2, h - h // 2, last)
+            todo += [(y + h // 2, h - h // 2, last), (y, h // 2, False)]
         else:
             recs.append((y, h, stream, last))
-
-    heights = jobwriter.band_heights(raster.shape[0], ls, chunk=chunk)
-    y = 0
-    for i, h in enumerate(heights):
-        emit(y, h, i == len(heights) - 1)
-        y += h
     return recs
+
+
+def page_bands(page, bpp, toner_save=False):
+    """8-bit gray page at the paper size -> its band records in raster mode bpp (4 or 2)"""
+    h600, w600 = page.shape
+    if bpp == 4:
+        ls = ((w600 * 4 + 31) // 32) * 4
+        raster = pack4(screens.render_native(page, -(-h600 * 2 // 3), toner_save=toner_save), ls)
+        param, chunk = jobwriter.PARAM_4BPP, 256
+    else:
+        ls = ((w600 * 2 + 31) // 32) * 4
+        raster = pack2(screens.render_600_2bpp(page, toner_save=toner_save), ls)
+        param, chunk = jobwriter.PARAM_2BPP, 384
+    return [jobwriter.band_record(w600, h, y, s, last, param=param)
+            for (y, h, s, last) in encode_page(raster, ls, param, chunk=chunk)]
 
 
 def build_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery", copies=1, collate=True, options=None,
@@ -54,16 +67,7 @@ def build_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery",
     bpp = jobwriter.job_bpp(media, media_type, options)
     pages = []
     for gray in pages_gray600:
-        page = fit_gray(gray, w600, h600, centre=centre)
-        if bpp == 4:
-            ls = ((w600 * 4 + 31) // 32) * 4
-            raster = pack4(screens.render_native(page, -(-h600 * 2 // 3), toner_save=toner_save), ls)
-            param, chunk = jobwriter.PARAM_4BPP, 256
-        else:
-            ls = ((w600 * 2 + 31) // 32) * 4
-            raster = pack2(screens.render_600_2bpp(page, toner_save=toner_save), ls)
-            param, chunk = jobwriter.PARAM_2BPP, 384
-        pages.append([jobwriter.band_record(w600, h, y, s, last, param=param)
-                      for (y, h, s, last) in encode_page(raster, ls, param, chunk=chunk)])
+        pages.append(page_bands(fit_gray(gray, w600, h600, centre=centre), bpp, toner_save))
+        del gray                           # not kept while the next page is read
     return jobwriter.build_job(pages, media=media, media_type=media_type, bpp=bpp, copies=copies, collate=collate,
                             options=options, **job_kw)

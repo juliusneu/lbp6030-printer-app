@@ -21,6 +21,7 @@ def _pages(path, content_type, media, copies, tmpdir, renderer, fit, max_sheets,
             if done[0] * copies > max_sheets:
                 raise ValueError(f"more than {max_sheets} sheets")
             yield page
+            del page                       # not kept while the next page is read
     return count, counted(), done
 
 
@@ -50,11 +51,13 @@ def iter_jobs(path, tmpdir, content_type="application/pdf", media="iso_a4_210x29
 
     def jobs():
         kept, size = [], 1
-        for first in pages:
-            job = pipeline.build_gray(itertools.chain([first], itertools.islice(pages, size - 1)), media=media,
-                                      media_type=media_type, copies=1 if collated else copies, collate=False,
-                                      options=options, toner_save=toner_save, job_name=job_name, user=user,
-                                      host=host_name)
+        while True:
+            before = done[0]
+            job = pipeline.build_gray(itertools.islice(pages, size), media=media, media_type=media_type,
+                                      copies=1 if collated else copies, collate=False, options=options,
+                                      toner_save=toner_save, job_name=job_name, user=user, host=host_name)
+            if done[0] == before:          # no pages left
+                break
             if collated:
                 kept.append(job)
             yield job

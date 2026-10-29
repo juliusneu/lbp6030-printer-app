@@ -1,5 +1,6 @@
 """Input pages -> 8-bit gray pages at 600x600 dpi (255 = white): PDF (macOS Quartz, poppler as fallback), PWG
 Raster and Apple Raster (URF) as sent by AirPrint / IPP Everywhere clients, and JPEG/PNG."""
+import mmap
 import os
 import re
 import struct
@@ -41,7 +42,7 @@ def read_pgm(path):
     with open(path, "rb") as f:
         data = f.read()
     w, h, i = _pgm_header(data)
-    return np.frombuffer(data[i:i + w * h], dtype=np.uint8).reshape(h, w)
+    return np.frombuffer(memoryview(data)[i:i + w * h], dtype=np.uint8).reshape(h, w)     # no copy of the pixels
 
 
 def pgm_size(path):
@@ -58,7 +59,10 @@ def orient(bits, mode="auto"):
 
 
 def fit_gray(gray, w, h, centre=False):
-    """Crop / pad (white) a page to exactly w x h; centre=True centres a smaller page."""
+    """Crop / pad (white) a page to exactly w x h; centre=True centres a smaller page. A page of that size is
+    returned as it is."""
+    if gray.shape == (h, w) and gray.dtype == np.uint8:
+        return gray
     if centre and gray.shape[0] <= h and gray.shape[1] <= w:
         out = np.full((h, w), 255, dtype=np.uint8)
         y0, x0 = (h - gray.shape[0]) // 2, (w - gray.shape[1]) // 2
@@ -235,6 +239,12 @@ def iter_pwg(data):
     if data[:4] != b"RaS2":
         raise ValueError("not a PWG Raster stream")
     pos = 4
+
+    def page(width, height, bpp_bytes, white_is_zero):       # a function, so that the generator keeps no page
+        nonlocal pos
+        rows, pos = _unpack_lines(data, pos, width, height, bpp_bytes, urf=False)
+        return _to_gray(rows, width, bpp_bytes, white_is_zero)
+
     while pos + 1796 <= len(data):
         h = data[pos:pos + 1796]
         pos += 1796
@@ -245,9 +255,8 @@ def iter_pwg(data):
         bpp_bytes = bits_pixel // 8
         if bits_pixel not in (8, 24, 32):
             raise ValueError(f"unsupported PWG raster depth {bits_pixel}")
-        rows, pos = _unpack_lines(data, pos, width, height, bpp_bytes, urf=False)
         # colour space 3 (K) has 0 = white; the gray and RGB spaces have 0 = black
-        yield _to_gray(rows, width, bpp_bytes, white_is_zero=(cspace == 3)), xdpi, ydpi
+        yield page(width, height, bpp_bytes, cspace == 3), xdpi, ydpi
 
 
 def iter_urf(data):
@@ -256,15 +265,20 @@ def iter_urf(data):
         raise ValueError("not an Apple Raster (URF) stream")
     count = struct.unpack(">I", data[8:12])[0]
     pos, k = 12, 0
+
+    def page(width, height, bpp_bytes):                       # a function, so that the generator keeps no page
+        nonlocal pos
+        rows, pos = _unpack_lines(data, pos, width, height, bpp_bytes, urf=True)
+        return _to_gray(rows, width, bpp_bytes)
+
     while pos + 32 <= len(data) and (count == 0 or k < count):
         bpp = data[pos]
         width, height, dpi = struct.unpack(">III", data[pos + 12:pos + 24])
         pos += 32
         if bpp not in (8, 24, 32):
             raise ValueError(f"unsupported URF depth {bpp}")
-        rows, pos = _unpack_lines(data, pos, width, height, bpp // 8, urf=True)
         k += 1
-        yield _to_gray(rows, width, bpp // 8), dpi, dpi
+        yield page(width, height, bpp // 8), dpi, dpi
 
 
 def read_pwg(data):
@@ -341,7 +355,7 @@ def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto",
     raster = head[:4] == b"RaS2" or head == b"UNIRAST\x00"
     if raster:
         with open(path, "rb") as f:
-            data = f.read()
+            data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)    # read as needed, not loaded into memory
         reader = iter_pwg if head[:4] == b"RaS2" else iter_urf
         count = struct.unpack(">I", data[8:12])[0] or None if head == b"UNIRAST\x00" else None
         if count is None:
@@ -356,12 +370,17 @@ def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto",
     count = sum(1 for n in range(1, count + 1) if selected(n, page_ranges))
 
     def pages():
-        for n, (gray, xdpi, ydpi) in enumerate(raw, 1):
+        n = 0
+        for gray, xdpi, ydpi in raw:       # (enumerate would keep the last page while the next one is read)
+            n += 1
             if not selected(n, page_ranges):
                 continue
             g = to_600(gray, xdpi, ydpi)
+            del gray                       # pages are large: none is kept longer than needed
             if raster:
                 g = snap_antialiasing(g)
             g, scaled = fit_to_paper(g, paper_w, paper_h, rotate, fit)
-            yield fit_gray(g, paper_w, paper_h, centre=scaled or not raster)
+            g = fit_gray(g, paper_w, paper_h, centre=scaled or not raster)
+            yield g
+            del g
     return count, pages()
