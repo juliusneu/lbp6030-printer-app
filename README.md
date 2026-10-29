@@ -47,7 +47,9 @@ printer-app/install.sh --uninstall
 ```
 Then add the printer in System Settings > Printers & Scanners; iPhones see it in the Print dialog. The printer app
 accepts PDF (rendered with Quartz, like the command line, so Macs send the document rather than pixels), Apple
-Raster, PWG Raster and JPEG. The background
+Raster, PWG Raster and JPEG, with page ranges. Long documents go to the printer in parts (1, 2, 4, 8, then 16 pages),
+so the first page prints within seconds while the rest is prepared. A job waits up to an hour for a printer that is
+switched off or asleep, and can be canceled meanwhile. Only clients on the local network are served. The background
 job runs inside a small launcher, "LBP6030 Printer App", which `install.sh` builds into `build/`. It logs to
 `~/Library/Logs/lbp6030-printer-app.log` and shows up under System Settings > General > Login Items & Extensions.
 If it cannot start (for example when its Python environment is missing), it shows a notification and stays
@@ -58,8 +60,10 @@ macOS settings:
 - **Local Network permission:** macOS asks once whether the printer app may find devices on your local network;
   allow it. If jobs fail with "No route to host", turn it on under System Settings > Privacy & Security > Local
   Network ("LBP6030 Printer App" for the background job, your terminal app when run in a terminal).
-- **Keep the Mac awake:** System Settings > Energy, "Prevent automatic sleeping when the display is off" and "Wake
-  for network access".
+- **Sleep:** the Mac stays awake while a job prints. To receive jobs, it has to be awake or woken by the network:
+  turn on "Wake for network access" (System Settings > Energy). Without a Bonjour sleep proxy (an Apple TV or
+  HomePod) the printer disappears from other devices while the Mac sleeps; then also turn on "Prevent automatic
+  sleeping when the display is off".
 
 ## How it works
 
@@ -88,6 +92,13 @@ in [docs/compression-notes.md](docs/compression-notes.md).
 ```bash
 python3 -m unittest discover tests
 ```
+IPP conformance with CUPS's `ipptool`, against a second instance that writes jobs to a folder instead of printing:
+```bash
+python3 -m lbp6030 serve 192.0.2.1 --port 8632 --dry-run /tmp/dry --no-bonjour &
+cd /usr/share/cups/ipptool && ipptool -t -f document-a4.pdf ipp://localhost:8632/ipp/print ipp-1.1.test ipp-2.0.test
+```
+All of these pass. `ipp-everywhere.test` (PWG 5100.14) passes except for `overrides-supported` (per-page overrides
+are not supported); its document tests need the PWG raster samples, which macOS doesn't ship.
 The printer icon is drawn in `printer-app/icon.svg`; after changing it, regenerate the PNGs the server sends:
 `swiftc -O quartz/svg2png.swift -o build/svg2png && build/svg2png printer-app/icon.svg lbp6030/icons 512 128 48`
 

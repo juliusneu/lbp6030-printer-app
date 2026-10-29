@@ -514,7 +514,7 @@ class Server(unittest.TestCase):
         printer.current = job
         printer._set_status(dict(reachable=True, state="printing", errors=[], reasons=[], pages=112,
                                  toner_level=90, toner_max=100, toner_name="Toner"))
-        attrs = dict((a[1], a[2]) for a in printer.job_attributes(job, "localhost"))
+        attrs = dict((a[1], a[2]) for a in printer.job_attributes(job, "localhost", {"all"}))
         self.assertEqual((attrs["job-impressions"], attrs["job-impressions-completed"]), ([40], [12]))
         self.assertEqual(printer.state_message(), "Printing (12 of 40 pages).")
 

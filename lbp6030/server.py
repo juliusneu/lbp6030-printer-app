@@ -34,7 +34,7 @@ MAX_REQUEST = 1 << 30                     # request bodies and decompressed docu
 MAX_ATTRIBUTES = 1 << 20                  # the IPP attributes before the document
 MAX_CLIENTS = 32                          # connections served at a time
 PRINTER_WAIT = 3600                       # a job waits this long for a printer that is switched off or asleep
-SHARED = ipaddress.ip_network("100.64.0.0/10")   # carrier-grade NAT space, used by VPNs such as Tailscale
+SHARED = ipaddress.ip_network("100.64.0.0/10")   # shared address space (RFC 6598), not routed on the internet
 JOB_TIMEOUT = 60                          # multiple-operation-time-out: a created job must get its document by then
 COMPRESSIONS = ("none", "gzip", "deflate")
 OPERATIONS = {0x0002: "Print-Job", 0x0004: "Validate-Job", 0x0005: "Create-Job", 0x0006: "Send-Document",
@@ -69,7 +69,7 @@ def bonjour_host():
 
 def local_client(client, server):
     """clients on this computer or the local network: loopback, link-local, private and unique-local addresses, the
-    shared 100.64/10 range (VPNs), and global IPv6 addresses in the /64 of the address they connected to"""
+    shared 100.64/10 range, and global IPv6 addresses in the /64 of the address they connected to"""
     def plain(text):
         ip = ipaddress.ip_address(text.split("%")[0])
         return (ip.ipv4_mapped or ip) if ip.version == 6 else ip
@@ -78,6 +78,11 @@ def local_client(client, server):
         return True
     return ip.version == own.version == 6 and \
         ipaddress.ip_network(f"{ip}/64", strict=False) == ipaddress.ip_network(f"{own}/64", strict=False)
+
+
+def wanted(req, default):
+    """requested-attributes as a set, or the default"""
+    return set(req.values("requested-attributes")) or default
 
 
 def keep_awake():
@@ -209,9 +214,9 @@ class Printer:
 
     def _operation(self, req, op, uri_host, reply):
         if op == "Get-Printer-Attributes":
-            wanted = set(req.values("requested-attributes")) or {"all"}
+            names = wanted(req, {"all"})
             attrs = [a for a in self.printer_attributes(uri_host)
-                     if wanted & {"all", "printer-description", "job-template", a[1]}]
+                     if names & {"all", "printer-description", "job-template", a[1]}]
             return reply(ipp.OK, [(ipp.PRINTER, attrs)])
         if op in ("Validate-Job", "Create-Job", "Print-Job"):
             fmt = req.get("document-format")
@@ -238,9 +243,9 @@ class Printer:
             if op == "Print-Job":
                 error = self._add_document(job, req, last=True)
                 if error:
-                    return reply(ipp.COMPRESSION_ERROR, [(ipp.JOB, self.job_attributes(job, uri_host, brief=True))],
+                    return reply(ipp.COMPRESSION_ERROR, [(ipp.JOB, self.job_attributes(job, uri_host))],
                                  message=error)
-            return reply(ipp.OK, [(ipp.JOB, self.job_attributes(job, uri_host, brief=True))])
+            return reply(ipp.OK, [(ipp.JOB, self.job_attributes(job, uri_host))])
         if op in ("Send-Document", "Cancel-Job", "Get-Job-Attributes", "Close-Job"):
             job_id = req.get("job-id")
             if job_id is None and req.get("job-uri"):
@@ -249,7 +254,9 @@ class Printer:
             if job is None:
                 return reply(ipp.NOT_FOUND, message="Job not found.")
             if op == "Send-Document":
-                last = bool(req.get("last-document", True))
+                last = req.get("last-document")
+                if not isinstance(last, bool):
+                    return reply(ipp.BAD_REQUEST, message="Missing required last-document attribute.")
                 fmt = req.get("document-format")
                 if fmt and fmt not in self.formats:
                     return reply(ipp.FORMAT_NOT_SUPPORTED, [(ipp.UNSUPPORTED, [(ipp.MIME, "document-format", [fmt])])],
@@ -263,10 +270,10 @@ class Printer:
                     error = self._add_document(job, req, last)
                     if error:
                         return reply(ipp.COMPRESSION_ERROR,
-                                     [(ipp.JOB, self.job_attributes(job, uri_host, brief=True))], message=error)
+                                     [(ipp.JOB, self.job_attributes(job, uri_host))], message=error)
                 elif last:                       # an empty Send-Document that only closes the job
                     self._queue(job)
-                return reply(ipp.OK, [(ipp.JOB, self.job_attributes(job, uri_host, brief=True))])
+                return reply(ipp.OK, [(ipp.JOB, self.job_attributes(job, uri_host))])
             if op == "Cancel-Job":
                 with self.lock:
                     if not self._cancel(job):
@@ -276,14 +283,26 @@ class Printer:
                 if job.document is not None:
                     self._queue(job)
                 return reply(ipp.OK)
-            return reply(ipp.OK, [(ipp.JOB, self.job_attributes(job, uri_host))])
+            return reply(ipp.OK, [(ipp.JOB, self.job_attributes(job, uri_host, wanted(req, {"all"})))])
         if op == "Get-Jobs":
             which = req.get("which-jobs", "not-completed")
-            done = (CANCELED, ABORTED, COMPLETED)
+            if which not in ("completed", "not-completed", "all"):
+                return reply(ipp.ATTRIBUTES_NOT_SUPPORTED, [(ipp.UNSUPPORTED, [(ipp.KEYWORD, "which-jobs", [which])])],
+                             message="Unsupported which-jobs value.")
+            user = jobwriter.short_name(str(req.get("requesting-user-name") or "anonymous"), 255)
             with self.lock:
-                snapshot = sorted(self.jobs.values(), key=lambda j: j.id)
-            jobs = [j for j in snapshot if which == "all" or (which == "completed") == (j.state in done)]
-            return reply(ipp.OK, [(ipp.JOB, self.job_attributes(j, uri_host, brief=True)) for j in jobs])
+                snapshot = list(self.jobs.values())
+            ended = (CANCELED, ABORTED, COMPLETED)
+            # not-completed jobs in the order they print, then completed ones most recent first (RFC 8011 4.2.6.1)
+            jobs = sorted((j for j in snapshot if j.state not in ended), key=lambda j: j.id) + \
+                sorted((j for j in snapshot if j.state in ended), key=lambda j: -(j.completed or 0))
+            jobs = [j for j in jobs if (which == "all" or (which == "completed") == (j.state in ended))
+                    and (not req.get("my-jobs") or j.user == user)]
+            limit = req.get("limit")
+            if isinstance(limit, int) and limit > 0:
+                jobs = jobs[:limit]
+            names = wanted(req, {"job-id", "job-uri"})
+            return reply(ipp.OK, [(ipp.JOB, self.job_attributes(j, uri_host, names)) for j in jobs])
         if op == "Cancel-My-Jobs":
             user = jobwriter.short_name(str(req.get("requesting-user-name") or "anonymous"), 255)
             with self.lock:
@@ -478,7 +497,9 @@ class Printer:
         ]
         return a
 
-    def job_attributes(self, job, uri_host, brief=False):
+    def job_attributes(self, job, uri_host, names=None):
+        """names: the requested attributes (or "all", "job-description", "job-template"); None: the short set that
+        job-creation responses carry"""
         a = [
             (ipp.INTEGER, "job-id", [job.id]),
             (ipp.URI, "job-uri", [f"ipp://{uri_host}/ipp/print/{job.id}"]),
@@ -487,7 +508,7 @@ class Printer:
         ]
         if job.message:
             a.append((ipp.TEXT, "job-state-message", [job.message]))
-        if brief:
+        if names is None:
             return a
         start = self.started
         a += [
@@ -509,7 +530,9 @@ class Printer:
                          (ipp.NO_VALUE, f"time-at-{name}", [None]))
             a.append((ipp.DATETIME, f"date-time-at-{name}", [ipp_time(t)]) if t else
                      (ipp.NO_VALUE, f"date-time-at-{name}", [None]))
-        return a
+        if {"all", "job-description"} & names:
+            return a
+        return [x for x in a if x[1] in names]
 
     def state_message(self):
         job, reasons = self.current, ", ".join(REASONS.get(r, r) for r in self.status["reasons"])
