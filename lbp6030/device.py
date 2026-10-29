@@ -65,7 +65,7 @@ def split_jobs(buf):
 
 
 def validate(buf, max_sheets=None):
-    """structural checks + full decode of every band with our own decoder.
+    """structural checks + every band checked against the codec rules (bandcodec.check_band).
     Returns (problems, info); info["sheets"] = pages x copy count x collated jobs."""
     problems = []
     pk_all = list(jobparser.packets(buf))
@@ -85,7 +85,7 @@ def validate(buf, max_sheets=None):
     counts = {struct.unpack(">I", p["payload"][2:6])[0] for p in pk
               if p["op"] in (0x12, 0x15) and p["payload"][:2] == b"\x01\x13"}
     try:
-        pages = decode.decode_job_bytes(job)
+        pages = decode.check_pdl(jobparser.pdl_from_job(job))
     except Exception as e:  # noqa: BLE001
         return problems + [f"band decode failed: {e}"], dict(sheets=0, pages=0)
     if counts != {len(pages) * copies}:

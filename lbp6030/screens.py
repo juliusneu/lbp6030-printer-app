@@ -80,23 +80,23 @@ def screen_native(ink, tone_points=TONE, y0=0, x0=0):
     return np.rint(v * 14).astype(np.uint8)
 
 
-def _shift(m, dy, dx):
-    out = np.zeros_like(m)
-    h, w = m.shape
-    ys, yd = (slice(dy, h), slice(0, h - dy)) if dy >= 0 else (slice(0, h + dy), slice(-dy, h))
-    xs, xd = (slice(dx, w), slice(0, w - dx)) if dx >= 0 else (slice(0, w + dx), slice(-dx, w))
-    out[yd, xd] = m[ys, xs]
-    return out
+def _and_window(m, r, axis):
+    """out[i] = AND of m[i - r .. i + r] along axis, unset outside the array; by doubling the window span"""
+    if r <= 0:
+        return m.copy()
+    n, size = m.shape[axis], 2 * r + 1
+    m = np.moveaxis(m, axis, 0)
+    w = np.zeros((n + 2 * r,) + m.shape[1:], dtype=bool)
+    w[r:r + n] = m
+    span = 1                                          # w[i] = AND of the padded rows i .. i + span - 1
+    while 2 * span <= size:
+        w = w[:-span] & w[span:]
+        span *= 2
+    return np.moveaxis(w[:n] & w[size - span:size - span + n], 0, axis)
 
 
 def erode(m, ry, rx):
-    r = m.copy()
-    for dx in range(1, rx + 1):
-        r &= _shift(m, 0, dx) & _shift(m, 0, -dx)
-    r2 = r.copy()
-    for dy in range(1, ry + 1):
-        r2 &= _shift(r, dy, 0) & _shift(r, -dy, 0)
-    return r2
+    return _and_window(_and_window(m, rx, 1), ry, 0)
 
 
 def dilate(m, ry, rx):
@@ -116,6 +116,14 @@ def render_native(gray600, rows400, toner_save=False, thin_boost=0.25, chunk=512
     output row (levels 0/4/9/14); gray areas are averaged onto the 400-dpi rows and
     screened where at least half of a pixel is gray; thin gray features are solid, darkened by thin_boost."""
     h600, w = gray600.shape
+    if not ((gray600 > 0) & (gray600 < 255)).any():   # black and white only (text): the black levels are all
+        k = np.arange(rows400)
+        m, even = k // 2, (k % 2) == 0
+        black = np.zeros((h600 + 4, w), dtype=np.uint8)   # padded row i = source row i - 1, white outside
+        black[1:h600 + 1] = gray600 == 0
+        full = black[np.minimum(np.where(even, 3 * m + 1, 3 * m + 2), h600 + 3)]
+        half = black[np.minimum(np.where(even, 3 * m, 3 * m + 3), h600 + 3)]
+        return _LUT[full * 2 + half]
     tp = tone_curve(toner_save)
     v_text = np.zeros((rows400, w), dtype=np.uint8)
     w_gray = np.zeros((rows400, w), dtype=np.float32)
@@ -157,6 +165,8 @@ def render_600_2bpp(gray600, toner_save=False, thin_boost=0.25):
     clustered screen works without stripes; thin gray features get a fine 4x4 dither of the darkened ink."""
     g = gray600
     gray = (g > 0) & (g < 255)
+    if not gray.any():                                # black and white only (text)
+        return (g == 0).astype(np.uint8) * 3
     d = tone(np.where(gray, 1.0 - g.astype(np.float32) / 255.0, 0.0), tone_curve(toner_save)).astype(np.float32)
     areas, thin = split_gray(gray, (4, 4), (20, 20))
     h, w = g.shape

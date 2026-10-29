@@ -1,8 +1,10 @@
-"""Band compression: BandEncoder and decode_band. Format: docs/PROTOCOL.md section 5.
+"""Band compression: BandEncoder, check_band and decode_band. Format: docs/PROTOCOL.md section 5.
 
 The encoder is greedy: at every position it takes the longest copy from the five copy distances, or else a literal
 (stash entry, zero byte or plain byte). It only sends what the printer is seen to receive: copies of at least
 2 bytes that stay inside their row and the band, and stash entries written earlier in the same band."""
+import re
+
 import numpy as np
 
 XOR = 0x43
@@ -26,50 +28,48 @@ def distances(param, ls):
             "R3": param[0], "R4": param[6] | (param[7] << 8), "R5": param[1]}
 
 
-class BitWriter:
-    def __init__(self):
-        self.acc = self.n = 0
-        self.out = bytearray()
-
-    def put(self, value, n):
-        self.acc = (self.acc << n) | value
-        self.n += n
-        while self.n >= 8:
-            self.n -= 8
-            self.out.append(((self.acc >> self.n) & 0xFF) ^ XOR)
-        self.acc &= (1 << self.n) - 1
-
-    def number(self, v):
-        """0..127: k ones, a zero and k+1 bits N = 2**(k+2) - 1 - v (k >= 1); 1 = 00, 2 = 011, 3 = 010; 0 = 111111"""
-        if v == 0:
-            self.put(0b111111, 6)
-        elif v == 1:
-            self.put(0b00, 2)
-        elif v < 4:
-            self.put(0b011 if v == 2 else 0b010, 3)
-        else:
-            k = v.bit_length() - 2
-            self.put(((1 << k) - 1) << 1, k + 1)
-            self.put((1 << (k + 2)) - 1 - v, k + 1)
-
-    def pad32(self):
-        k = -(len(self.out) * 8 + self.n) % 32
-        self.put((1 << k) - 1, k)
-
-    def tobytes(self):
-        assert self.n == 0
-        return bytes(self.out)
+XOR_TABLE = bytes(b ^ XOR for b in range(256))
 
 
-def run_lengths(a, dist, ls):
-    """run[p] = number of bytes from p on that equal the bytes `dist` back, within p's row and the band"""
+def _number(v):
+    """(bits, length) of a count 0..127: k ones, a zero and k+1 bits N = 2**(k+2) - 1 - v (k >= 1);
+    1 = 00, 2 = 011, 3 = 010; 0 = 111111"""
+    if v == 0:
+        return 0b111111, 6
+    if v == 1:
+        return 0b00, 2
+    if v < 4:
+        return (0b011 if v == 2 else 0b010), 3
+    k = v.bit_length() - 2
+    return (((1 << k) - 1) << 1 << (k + 1)) | ((1 << (k + 2)) - 1 - v), 2 * (k + 1)
+
+
+def _join(a, b):
+    return (a[0] << b[1]) | b[0], a[1] + b[1]
+
+
+# every token as one (bits, length) code
+NUMBER = [_number(v) for v in range(128)]
+COPY_CODE = {c: [_join(OP[c], NUMBER[r]) for r in range(128)] for c in COPIES}
+PF_CODE = [_join(OP["PF"], NUMBER[k]) for k in range(128)]
+BY_CODE = [_join(OP["BY"], (b, 8)) for b in range(256)]
+RB_CODE = [_join(OP["RB"], (15 - i, 4)) for i in range(16)]
+
+
+def run_lengths(a, dvals, ls):
+    """run[i, p] = number of bytes from p on that equal the bytes dvals[i] back, within p's row and the band,
+    at most MAX_COUNT"""
     n = len(a)
-    eq = np.zeros(n, dtype=bool)
-    if 0 < dist < n:
-        eq[dist:] = a[dist:] == a[:n - dist]
-    col = np.arange(ls, dtype=np.int32)
-    stop = np.where(eq.reshape(-1, ls), ls, col)            # column of the first mismatch at or after p
-    return (np.minimum.accumulate(stop[:, ::-1], axis=1)[:, ::-1] - col).ravel()
+    eq = np.zeros((len(dvals), n), dtype=bool)
+    for i, d in enumerate(dvals):
+        if 0 < d < n:
+            np.equal(a[d:], a[:n - d], out=eq[i, d:])
+    t = np.int16 if ls < 1 << 15 else np.int32
+    col = np.arange(ls, dtype=t)
+    stop = np.where(eq.reshape(-1, ls), t(ls), col)          # column of the first mismatch at or after p
+    run = np.minimum.accumulate(stop[:, ::-1], axis=1)[:, ::-1]
+    run -= col
+    return np.minimum(run.reshape(len(dvals), n), MAX_COUNT)
 
 
 class BandEncoder:
@@ -78,64 +78,132 @@ class BandEncoder:
 
     def encode(self, band, ls, lines, last):
         """band: ls * lines raster bytes -> compressed data (without the band record around it)"""
-        a = np.frombuffer(bytes(band), dtype=np.uint8)
+        data = bytes(band)
+        a = np.frombuffer(data, dtype=np.uint8)
         if len(a) != ls * lines:
             raise ValueError("band size does not match ls * lines")
         dist = distances(self.param, ls)
         dvals = sorted(set(dist.values()))
         slot = {d: i for i, d in enumerate(dvals)}
-        runs = np.minimum(np.stack([run_lengths(a, d, ls) for d in dvals]), MAX_COUNT)
+        runs = run_lengths(a, dvals, ls)
         longest = runs.max(axis=0)
-        # bit i set: distance dvals[i] gives the longest copy here. Among those, the first command in COPIES order
-        # is the cheapest (COPIES is sorted by opcode length).
-        which = sum((runs[i] == longest).astype(np.int32) << i for i in range(len(dvals)))
-        longest, which = longest.tolist(), which.tolist()
-        data = bytes(band)
-        bw = BitWriter()
+        # bit i set: distance dvals[i] gives the longest copy here
+        which = np.zeros(len(a), dtype=np.uint8)
+        for i in range(len(dvals)):
+            which |= (runs[i] == longest).view(np.uint8) << i
+        # R2 swaps the R0/R2 distances, R5 the R3/R5 ones. Per swap state and mask: the first command in COPIES order
+        # (the cheapest, COPIES is sorted by opcode length) whose current distance is in the mask, and the next state
+        table = []
+        for state in range(4):
+            d = dict(dist)
+            if state & 1:
+                d["R0"], d["R2"] = d["R2"], d["R0"]
+            if state & 2:
+                d["R3"], d["R5"] = d["R5"], d["R3"]
+            row = []
+            for m in range(1 << len(dvals)):
+                cmd = next((c for c in COPIES if m >> slot[d[c]] & 1), None)
+                row.append((COPY_CODE[cmd] if cmd else None, state ^ (cmd == "R2") ^ (2 if cmd == "R5" else 0)))
+            table.append(row)
+        lv, wv = memoryview(longest), memoryview(which)       # only read where a token starts
+        out = bytearray()
+        acc = nacc = state = 0
         stash = []                    # bytes written in this band, most recent first
         p, n = 0, len(data)
         while p < n:
-            length = longest[p]
+            length = lv[p]
             if length >= MIN_COPY:
-                m = which[p]
-                cmd = next(c for c in COPIES if m >> slot[dist[c]] & 1)
-                k, r = divmod(length, 128)
-                if k:
-                    bw.put(*OP["PF"])
-                    bw.number(k)
-                bw.put(*OP[cmd])
-                bw.number(r)
-                if cmd == "R2":
-                    dist["R0"], dist["R2"] = dist["R2"], dist["R0"]
-                elif cmd == "R5":
-                    dist["R3"], dist["R5"] = dist["R5"], dist["R3"]
+                codes, state = table[state][wv[p]]
+                if length >= 128:
+                    v, nb = PF_CODE[length >> 7]
+                    acc = (acc << nb) | v
+                    nacc += nb
+                v, nb = codes[length & 127]
                 p += length
-                continue
-            b = data[p]
-            if b in stash:
-                i = stash.index(b)
-                bw.put(*OP["RB"])
-                bw.put(15 - i, 4)
-                stash.pop(i)
-            elif b == 0:
-                bw.put(*OP["ZB"])
             else:
-                bw.put(*OP["BY"])
-                bw.put(b, 8)
-            stash.insert(0, b)
-            del stash[16:]
-            p += 1
-        bw.put(*OP["END"])
-        bw.put(END_BAND, 2)
-        bw.pad32()
+                b = data[p]
+                if b in stash:
+                    i = stash.index(b)
+                    v, nb = RB_CODE[i]
+                    del stash[i]
+                else:
+                    v, nb = OP["ZB"] if b == 0 else BY_CODE[b]
+                    if len(stash) == 16:
+                        stash.pop()
+                stash.insert(0, b)
+                p += 1
+            acc = (acc << nb) | v
+            nacc += nb
+            if nacc >= 32:
+                nacc -= 32
+                out += (acc >> nacc).to_bytes(4, "big")
+                acc &= (1 << nacc) - 1
+        acc, nacc = (acc << 10) | (OP["END"][0] << 2 | END_BAND), nacc + 10
+        k = -nacc % 32                                    # pad to 32 bits with ones
+        acc, nacc = (acc << k) | ((1 << k) - 1), nacc + k
         if last:
-            bw.put(*OP["END"])
-            bw.put(END_PAGE, 2)
-            bw.pad32()
-        return bw.tobytes()
+            acc, nacc = (acc << 32) | ((OP["END"][0] << 2 | END_PAGE) << 22) | ((1 << 22) - 1), nacc + 32
+        out += acc.to_bytes(nacc // 8, "big")
+        return bytes(out).translate(XOR_TABLE)
 
 
-# Decoder: validates jobs before they are sent, and is used by the tests.
+# check_band validates jobs before they are sent; decode_band, which builds the raster, is used by the tests.
+# Both raise the same FormatError for the same stream.
+
+_NUM = "0(?:0|1[01])|10[01]{2}|110[01]{3}|1110[01]{4}|11110[01]{5}|111110[01]{6}|111111"
+# the token grammar, a prefix code: R0 number | REPBYTE 4 bits | BYTE 8 bits | R2 | R3 | R4 | R5 number | ZEROBYTE |
+# PREFIX number | END 2 bits | 8 ones (no operation)
+TOKEN = re.compile(f"0({_NUM})|10([01]{{4}})|1101([01]{{8}})|1100({_NUM})|1110({_NUM})|11110({_NUM})"
+                   f"|111110({_NUM})|(11111101)|11111100({_NUM})|11111110([01]{{2}})|(11111111)")
+NUM = {format(c[0], f"0{c[1]}b"): v for v, c in enumerate(NUMBER)}
+ENDED = "stream ended before the end marker"
+
+
+def check_band(stream, ls, lines, param):
+    """decode_band without building the raster: the same FormatError for a malformed stream, else the band size.
+    Every check depends only on lengths (output, stash fill, distances), so the bytes are not needed."""
+    d = distances(param, ls)
+    dist = {1: d["R0"], 4: d["R2"], 5: d["R3"], 6: d["R4"], 7: d["R5"]}     # token group of a copy -> distance
+    total = ls * lines
+    n_out = stash = prefix = pos = 0
+    raw = bytes(stream).translate(XOR_TABLE)
+    bits = format(int.from_bytes(raw, "big"), f"0{len(raw) * 8}b") if raw else ""
+    for m in TOKEN.finditer(bits):
+        if m.start() != pos:                          # an incomplete token at the end
+            raise FormatError(ENDED)
+        pos = m.end()
+        g = m.lastindex
+        if g in dist:                                 # copy
+            n = prefix + NUM[m.group(g)]
+            prefix = 0
+            back = dist[g]
+            if n_out - back < 0 or n_out + n > total:
+                raise FormatError("copy outside the band")
+            if back <= 0 < n:                         # decode_band reads past its output (odd parameter bytes)
+                raise IndexError("bytearray index out of range")
+            n_out += n
+            if g == 4:
+                dist[1], dist[4] = dist[4], dist[1]
+            elif g == 7:
+                dist[5], dist[7] = dist[7], dist[5]
+        elif g in (2, 3, 8):                          # stash entry, byte, zero byte
+            if g == 2 and 15 - int(m.group(2), 2) >= stash:
+                raise FormatError("stash entry not written in this band")
+            if g != 2 and stash < 16:
+                stash += 1
+            n_out += 1
+            if n_out > total:
+                raise FormatError("band overrun")
+        elif g == 9:
+            prefix = 128 * NUM[m.group(9)]
+        elif g == 10:
+            break
+    else:
+        raise FormatError(ENDED)
+    if n_out != total:
+        raise FormatError(f"band decoded to {n_out} bytes, expected {total}")
+    return total
+
 
 class BitReader:
     def __init__(self, data):

@@ -44,6 +44,27 @@ class Codec(unittest.TestCase):
                 s = bandcodec.BandEncoder(param).encode(band.tobytes(), ls, lines, trial % 2 == 0)
                 self.assertEqual(bandcodec.decode_band(s, ls, lines, param), band.tobytes())
 
+    def test_check_band_agrees_with_decoder(self):
+        """the fast check used before sending refuses exactly what the decoder refuses, with the same message"""
+        rng = np.random.default_rng(11)
+        band = np.tile(rng.integers(0, 16, 40, dtype=np.uint8), 12)
+        band[::5] = rng.integers(0, 256, len(band[::5]), dtype=np.uint8)
+        good = bandcodec.BandEncoder(jobwriter.PARAM_4BPP).encode(band.tobytes(), 40, 12, True)
+        for trial in range(400):
+            s = bytearray(good)
+            for _ in range(int(rng.integers(1, 4))):
+                s[int(rng.integers(0, len(s)))] ^= 1 << int(rng.integers(0, 8))
+            if trial % 7 == 0:
+                s = s[:int(rng.integers(0, len(s)))]
+            outcome = []
+            for f in (bandcodec.decode_band, bandcodec.check_band):
+                try:
+                    f(bytes(s), 40, 12, jobwriter.PARAM_4BPP)
+                    outcome.append("ok")
+                except (bandcodec.FormatError, IndexError) as e:
+                    outcome.append(repr(e))
+            self.assertEqual(outcome[0], outcome[1])
+
 
 def page_with_content(w, h):
     g = np.full((h, w), 255, np.uint8)

@@ -1,4 +1,4 @@
-"""Decode jobs back to page rasters (0 = white) with bandcodec.decode_band, for validation and tests."""
+"""Check jobs (bandcodec.check_band, before sending) and decode them back to page rasters (0 = white, tests)."""
 import numpy as np
 
 from . import bandcodec, jobparser
@@ -42,6 +42,22 @@ def decode_pdl(pdl):
             assert b["w"] == w and b["y"] == len(raw) // lb, (b["y"], len(raw) // lb)
             raw += bandcodec.decode_band(b["stream"], lb, b["h"], b["param"])
         res.append(dict(w=w, h=len(raw) // lb, bpp=bpp, lb=lb, raw=bytes(raw)))
+    return res
+
+
+def check_pdl(pdl):
+    """decode_pdl without the rasters: [dict(w, h, bpp)] per page, the same exceptions"""
+    res = []
+    for p in page_split(pdl):
+        bands = p["bands"]
+        w = bands[0]["w"]
+        bpp = p["bpp"]
+        lb = line_bytes(w, bpp)
+        n = 0
+        for b in bands:
+            assert b["w"] == w and b["y"] == n // lb, (b["y"], n // lb)
+            n += bandcodec.check_band(b["stream"], lb, b["h"], b["param"])
+        res.append(dict(w=w, h=n // lb, bpp=bpp))
     return res
 
 

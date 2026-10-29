@@ -307,6 +307,8 @@ def snap_antialiasing(gray, dark=48, light=232):
     g[g <= dark] = 0
     g[g >= light] = 255
     inter = (g > 0) & (g < 255)
+    if not inter.any():
+        return g
     large = dilate(erode(inter, 2, 2), 2, 2) & inter        # gray areas wider than ~5 px stay gray
     fringe = inter & ~large & dilate(g == 0, 1, 1)
     g[fringe & (g < 128)] = 0
