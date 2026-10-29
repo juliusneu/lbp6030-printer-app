@@ -68,14 +68,14 @@ def validate(buf, max_sheets=None):
     """structural checks + every band checked against the codec rules (bandcodec.check_band).
     Returns (problems, info); info["sheets"] = pages x copy count x collated jobs."""
     problems = []
-    pk_all = list(jobparser.packets(buf))
-    if not pk_all or pk_all[0]["op"] != 0x6B:
+    ops = [p["op"] for p in jobparser.packets(buf)]
+    if not ops or ops[0] != 0x6B:
         problems.append("first packet is not a job header (0x006B)")
     jobs = split_jobs(buf)
     if any(j != jobs[0] for j in jobs[1:]):
         problems.append("concatenated jobs differ (only identical collated copies are expected)")
     job = jobs[0]
-    pk = list(jobparser.packets(job))
+    pk = [p for p in jobparser.packets(job) if p["op"] != 0x1A]       # all but the page data
     size_fields = [p for p in pk if p["op"] == 0x12 and p["payload"][:2] == b"\x07\xd6"]
     if len(size_fields) != 1 or struct.unpack(">I", size_fields[0]["payload"][2:6])[0] != len(job):
         problems.append("job size field (07d6) missing or != job size")

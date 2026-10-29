@@ -13,8 +13,7 @@ def page_split(pdl):
     pages = []
     cur = None
     bpp = None
-    toks = list(jobparser.tokens(pdl))
-    for i, (kind, off, b, t, v) in enumerate(toks):
+    for kind, off, b, t, v in jobparser.tokens(pdl):
         if kind == "op" and b == 0x03:
             cur = dict(start=off)
         if kind == "attr" and b == 0xE6 and cur is not None:

@@ -615,13 +615,13 @@ class Printer:
                                               job_name=job.name, user=job.user, fit=fit, max_sheets=MAX_SHEETS,
                                               page_ranges=ranges)
             job.sheets = count * copies
-            return self._deliver(job, parts)
+            return self._deliver(job, parts, repeated=copies > 1 and collate)
 
-    def _deliver(self, job, parts):
+    def _deliver(self, job, parts, repeated=False):
         """sends the parts, then waits for the page counter. A job that ends early still waits for the sheets it
         sent, so that the next job counts its sheets from after them."""
         try:
-            state, message = self._send_parts(job, parts)
+            state, message = self._send_parts(job, parts, repeated)
         except Exception:
             self._count_printed(job, early=True)
             raise
@@ -644,15 +644,16 @@ class Printer:
         return device.wait_printed(self.host, job.counter_start, job.impressions, self._set_status,
                                    timeout=60 + 10 * job.impressions if early else 1800)
 
-    def _send_parts(self, job, parts):
-        """each part (a complete printer job) is sent while the next is encoded"""
+    def _send_parts(self, job, parts, repeated=False):
+        """each part (a complete printer job) is sent while the next is encoded; repeated: the parts come again
+        (collated copies), so their check results are kept"""
         stamp, sending, n, checked = time.strftime("%Y%m%d-%H%M%S"), None, 0, {}
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             try:
                 for data in parts:
-                    if data not in checked:                   # collated copies send the same parts again
+                    if data not in checked:
                         checked[data] = device.validate(data, MAX_SHEETS)
-                    problems, info = checked[data]
+                    problems, info = checked[data] if repeated else checked.pop(data)
                     if problems:
                         return ABORTED, "Job failed validation: " + "; ".join(problems)
                     if sending:
