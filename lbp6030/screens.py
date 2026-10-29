@@ -3,6 +3,8 @@
 Pure black (text, rules) is kept sharp; gray areas get a clustered-dot screen and a tone curve; thin gray
 features (hairlines, small gray text) are drawn as solid strokes so they stay visible.
 """
+import functools
+
 import numpy as np
 
 # Nominal ink -> ink sent to the printer. Lifts light grays (otherwise invisible) and keeps white text on
@@ -69,30 +71,33 @@ def native_tile(v1=(5, 1), v2=(-1, 3), size=16):
     return (np.searchsorted(uniq, key) + 0.5) / abs(det)
 
 
-def screen_native(ink, tone_points=TONE, y0=0, x0=0):
-    """Ink (0..1) on the 600x400 grid -> 4-bit levels. Each dot grows one pixel at a time; the pixel currently
-    growing gets an intermediate level, which gives cell_area * 14 smooth steps while dots stay crisp."""
-    ink = tone(ink, tone_points)
-    t = tiled(native_tile(), y0, x0, *ink.shape)
-    n = int(round(1.0 / (2 * t.min())))
-    v = np.clip(ink * n - (t * n - 0.5), 0.0, 1.0)
-    v = np.where(ink <= 0, 0.0, np.where(ink >= 1, 1.0, v))
+def screen_native(d, t, n):
+    """Toned ink d against screen thresholds t -> 4-bit levels. Each dot grows one pixel at a time; the pixel currently
+    growing gets an intermediate level, which gives cell_area * 14 smooth steps while dots stay crisp. n: the cell
+    area (16)."""
+    v = np.clip(d * n - (t * n - 0.5), 0.0, 1.0)
+    v = np.where(d <= 0, 0.0, np.where(d >= 1, 1.0, v))
     return np.rint(v * 14).astype(np.uint8)
 
 
 def _and_window(m, r, axis):
-    """out[i] = AND of m[i - r .. i + r] along axis, unset outside the array; by doubling the window span"""
+    """out[i] = AND of m[i - r .. i + r] along axis (of a 2-D array), unset outside the array; by doubling the
+    window span"""
     if r <= 0:
         return m.copy()
     n, size = m.shape[axis], 2 * r + 1
-    m = np.moveaxis(m, axis, 0)
-    w = np.zeros((n + 2 * r,) + m.shape[1:], dtype=bool)
-    w[r:r + n] = m
-    span = 1                                          # w[i] = AND of the padded rows i .. i + span - 1
+
+    def at(a, b):                                     # the slice a:b along axis
+        return (slice(a, b), slice(None)) if axis == 0 else (slice(None), slice(a, b))
+    shape = list(m.shape)
+    shape[axis] += 2 * r
+    w = np.zeros(shape, dtype=bool)
+    w[at(r, r + n)] = m
+    span = 1                                          # w[i] = AND of the padded m[i .. i + span - 1]
     while 2 * span <= size:
-        w = w[:-span] & w[span:]
+        w = w[at(0, -span)] & w[at(span, None)]
         span *= 2
-    return np.moveaxis(w[:n] & w[size - span:size - span + n], 0, axis)
+    return w[at(0, n)] & w[at(size - span, size - span + n)]
 
 
 def erode(m, ry, rx):
@@ -111,67 +116,102 @@ def split_gray(gray_mask, thin_r, near_r):
     return big | near, thin & ~near
 
 
+@functools.lru_cache(maxsize=None)
+def _native_levels(toner_save, thin_boost, n):
+    """render_native's gray levels for every pair of source pixels, key = full * 256 + half (the rows weighted 1 and
+    1/2): solid[key] for thin features and screened[threshold index * 65536 + key] in gray areas, both at least the
+    black level"""
+    key = np.arange(65536)
+    full, half = (key >> 8).astype(np.uint8), (key & 255).astype(np.uint8)
+    black = _LUT[(full == 0).astype(np.int32) * 2 + (half == 0)]
+    fi, hi = (full > 0) & (full < 255), (half > 0) & (half < 255)
+    w_gray = ((fi * 2.0 + hi) / 3.0).astype(np.float32)               # gray share of the output pixel
+    s = (np.where(fi, 1.0 - full / 255.0, 0.0) * 2.0 + np.where(hi, 1.0 - half / 255.0, 0.0)) / 3.0
+    ink = np.where(w_gray > 0, s / np.maximum(w_gray, 1e-6), 0.0).astype(np.float32).astype(np.float64)
+    d = tone(ink, tone_curve(toner_save))
+    solid = np.maximum(black, flat_level(np.minimum(1.0, d + thin_boost) * (d > 0)))
+    screened = np.maximum(black, screen_native(d, np.unique(native_tile())[:, None], n))
+    return solid, screened.ravel()
+
+
 def render_native(gray600, rows400, toner_save=False, thin_boost=0.25, chunk=512):
     """Page for the 4 bpp 600x400 mode -> levels 0..14. Black keeps the area mapping of 1.5 source rows per
     output row (levels 0/4/9/14); gray areas are averaged onto the 400-dpi rows and
-    screened where at least half of a pixel is gray; thin gray features are solid, darkened by thin_boost."""
+    screened where at least half of a pixel is gray; thin gray features are solid, darkened by thin_boost.
+    Rows are done `chunk` at a time; gray levels come from tables over the two source pixels of an output pixel."""
     h600, w = gray600.shape
-    if not ((gray600 > 0) & (gray600 < 255)).any():   # black and white only (text): the black levels are all
-        k = np.arange(rows400)
-        m, even = k // 2, (k % 2) == 0
-        black = np.zeros((h600 + 4, w), dtype=np.uint8)   # padded row i = source row i - 1, white outside
-        black[1:h600 + 1] = gray600 == 0
-        full = black[np.minimum(np.where(even, 3 * m + 1, 3 * m + 2), h600 + 3)]
-        half = black[np.minimum(np.where(even, 3 * m, 3 * m + 3), h600 + 3)]
-        return _LUT[full * 2 + half]
-    tp = tone_curve(toner_save)
-    v_text = np.zeros((rows400, w), dtype=np.uint8)
-    w_gray = np.zeros((rows400, w), dtype=np.float32)
-    ink = np.zeros((rows400, w), dtype=np.float32)
+    k = np.arange(rows400)
+    m, even = k // 2, (k % 2) == 0
+    full_rows, half_rows = np.where(even, 3 * m, 3 * m + 1), np.where(even, 3 * m - 1, 3 * m + 2)
 
-    def rows600(idx):                         # padded index i -> source row i - 1, white outside the page
-        r = idx - 1
-        res = np.full((len(idx), w), 255, dtype=np.uint8)
+    def rows600(r):                           # source rows, white outside the page
+        res = np.full((len(r), w), 255, dtype=np.uint8)
         ok = (r >= 0) & (r < h600)
         res[ok] = gray600[r[ok]]
         return res
 
-    for k0 in range(0, rows400, chunk):
-        k = np.arange(k0, min(rows400, k0 + chunk))
-        m, even = k // 2, (k % 2) == 0
-        full = rows600(np.where(even, 3 * m + 1, 3 * m + 2))    # row weighted 1
-        half = rows600(np.where(even, 3 * m, 3 * m + 3))        # row weighted 1/2
-        sl = slice(k0, k0 + len(k))
-        v_text[sl] = _LUT[(full == 0).astype(np.int32) * 2 + (half == 0)]
-        fi, hi = (full > 0) & (full < 255), (half > 0) & (half < 255)
-        w_gray[sl] = (fi * 2.0 + hi) / 3.0
-        s = (np.where(fi, 1.0 - full / 255.0, 0.0) * 2.0 + np.where(hi, 1.0 - half / 255.0, 0.0)) / 3.0
-        ink[sl] = np.where(w_gray[sl] > 0, s / np.maximum(w_gray[sl], 1e-6), 0.0)
-
-    areas, thin = split_gray(w_gray >= 0.5, (3, 4), (14, 20))
     out = np.empty((rows400, w), dtype=np.uint8)
+    gray = np.empty((rows400, w), dtype=bool)         # at least half of the pixel is gray: its full source pixel
     for k0 in range(0, rows400, chunk):
-        sl = slice(k0, min(rows400, k0 + chunk))
-        i = ink[sl].astype(np.float64)
-        d = tone(i, tp)
-        v = np.where(areas[sl], screen_native(i, tp, y0=k0), 0)
-        v = np.where(thin[sl], flat_level(np.minimum(1.0, d + thin_boost) * (d > 0)), v)
-        out[sl] = np.maximum(v_text[sl], v)
+        full, half = rows600(full_rows[k0:k0 + chunk]), rows600(half_rows[k0:k0 + chunk])
+        out[k0:k0 + chunk] = _LUT[(full == 0).view(np.uint8) * 2 + (half == 0)]
+        gray[k0:k0 + chunk] = (full > 0) & (full < 255)
+    if not gray.any():                                # black and white only (text)
+        return out
+    tile = native_tile()
+    offset = tiled(np.searchsorted(np.unique(tile), tile) << 16, 0, 0, 16, w)   # threshold index * 65536
+    reach = 2 * 3 + 14                                # split_gray below looks this many rows away
+    for k0 in range(0, rows400, chunk):
+        k1 = min(rows400, k0 + chunk)
+        if not gray[k0:k1].any():
+            continue
+        a, b = max(0, k0 - reach), min(rows400, k1 + reach)
+        areas, thin = (x[k0 - a:k1 - a] for x in split_gray(gray[a:b], (3, 4), (14, 20)))
+        key = rows600(full_rows[k0:k1]).astype(np.intp) << 8 | rows600(half_rows[k0:k1])
+        n = int(round(1.0 / (2 * tiled(tile, k0, 0, min(16, k1 - k0), min(16, w)).min())))
+        solid, screened = _native_levels(toner_save, thin_boost, n)
+        if areas.any():
+            np.copyto(out[k0:k1], np.take(screened, key + offset[np.arange(k0, k1) % 16]), where=areas)
+        if thin.any():
+            np.copyto(out[k0:k1], np.take(solid, key), where=thin)
     return out
 
 
-def render_600_2bpp(gray600, toner_save=False, thin_boost=0.25):
+@functools.lru_cache(maxsize=None)
+def _dots_2bpp(toner_save, thin_boost):
+    """render_600_2bpp for every gray value (rows) and position in an 8x8 tile (columns): toner in gray areas, toner
+    in thin gray features"""
+    g = np.arange(256).astype(np.uint8)
+    gray = (g > 0) & (g < 255)
+    d = tone(np.where(gray, 1.0 - g.astype(np.float32) / 255.0, 0.0), tone_curve(toner_save)).astype(np.float32)
+    d = d[:, None, None]
+    areas = d > cluster45_tile(8)
+    thin = (np.minimum(1.0, d + thin_boost) > tiled(bayer_tile(4), 0, 0, 8, 8)) & (d > 0)
+    return areas.reshape(256, 64), thin.reshape(256, 64)
+
+
+def render_600_2bpp(gray600, toner_save=False, thin_boost=0.25, chunk=512):
     """Page for the 2 bpp 600x600 mode -> values 0 or 3. No row conversion in this mode, so a 45-degree 106 lpi
     clustered screen works without stripes; thin gray features get a fine 4x4 dither of the darkened ink."""
     g = gray600
-    gray = (g > 0) & (g < 255)
-    if not gray.any():                                # black and white only (text)
-        return (g == 0).astype(np.uint8) * 3
-    d = tone(np.where(gray, 1.0 - g.astype(np.float32) / 255.0, 0.0), tone_curve(toner_save)).astype(np.float32)
-    areas, thin = split_gray(gray, (4, 4), (20, 20))
     h, w = g.shape
-    v = np.zeros((h, w), dtype=np.uint8)
-    v[areas & (d > tiled(cluster45_tile(8), 0, 0, h, w))] = 3
-    v[thin & (np.minimum(1.0, d + thin_boost) > tiled(bayer_tile(4), 0, 0, h, w)) & (d > 0)] = 3
-    v[g == 0] = 3
+    v = np.empty((h, w), dtype=np.uint8)
+    gray = np.empty((h, w), dtype=bool)
+    for y0 in range(0, h, chunk):
+        rows = g[y0:y0 + chunk]
+        v[y0:y0 + chunk] = (rows == 0).view(np.uint8) * 3
+        gray[y0:y0 + chunk] = (rows > 0) & (rows < 255)
+    if not gray.any():                                # black and white only (text)
+        return v
+    areas_on, thin_on = (x.ravel() for x in _dots_2bpp(toner_save, thin_boost))
+    col = np.arange(w) % 8
+    reach = 2 * 4 + 20                                # split_gray below looks this many rows away
+    for y0 in range(0, h, chunk):
+        y1 = min(h, y0 + chunk)
+        if not gray[y0:y1].any():
+            continue
+        a, b = max(0, y0 - reach), min(h, y1 + reach)
+        areas, thin = (x[y0 - a:y1 - a] for x in split_gray(gray[a:b], (4, 4), (20, 20)))
+        idx = g[y0:y1].astype(np.intp) * 64 + (np.arange(y0, y1) % 8 * 8)[:, None] + col
+        v[y0:y1][(areas & areas_on[idx]) | (thin & thin_on[idx])] = 3
     return v
