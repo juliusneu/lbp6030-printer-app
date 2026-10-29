@@ -101,18 +101,29 @@ def send(buf, host, port=9100, stall=30, timeout=1800, report=lambda st: None):
     """one-way delivery; returns whatever the printer sent back (normally nothing).
     The printer takes data only as fast as it prints, so a long job takes minutes to send. When no data is taken for
     `stall` seconds (warming up, out of paper), sending goes on while the printer still answers SNMP, up to `timeout`
-    seconds in all."""
+    seconds in all. The same goes for a connection the printer refuses or leaves waiting while it finishes the
+    previous job."""
     end = time.time() + timeout
-    s = socket.create_connection((host, port), timeout=stall)
+
+    def keep_waiting():
+        st = status(host)
+        report(st)
+        return st["reachable"] and time.time() < end
+    while True:
+        try:
+            s = socket.create_connection((host, port), timeout=stall)
+            break
+        except (ConnectionRefusedError, socket.timeout):
+            if not keep_waiting():
+                raise
+            time.sleep(2)
     try:
         view = memoryview(buf)
         while view:
             try:
                 view = view[s.send(view[:1 << 16]):]
             except socket.timeout:
-                st = status(host)
-                report(st)
-                if not st["reachable"] or time.time() > end:
+                if not keep_waiting():
                     raise
         s.shutdown(socket.SHUT_WR)
         s.settimeout(3)

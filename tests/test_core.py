@@ -8,12 +8,14 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from lbp6030 import bandcodec, decode, device, ipp, jobwriter, media, pipeline, render, server  # noqa: E402
+from lbp6030 import bandcodec, decode, device, ipp, jobwriter, media, pipeline, printjob, render, server  # noqa: E402
 
 
 def read(path):
@@ -167,6 +169,26 @@ class Delivery(unittest.TestCase):
         self.assertGreater(time.time() - start, 0.6)
         self.assertEqual(bytes(got), data)
 
+    def test_printer_busy(self):
+        """a connection refused while the printer finishes the previous job is tried again"""
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            port = probe.getsockname()[1]
+        got = bytearray()
+
+        def printer_later():
+            time.sleep(1)
+            with socket.create_server(("127.0.0.1", port)) as srv:
+                conn, _ = srv.accept()
+                with conn:
+                    while chunk := conn.recv(65536):
+                        got.extend(chunk)
+        t = threading.Thread(target=printer_later, daemon=True)
+        t.start()
+        with mock.patch.object(device, "status", return_value={"reachable": True}):
+            device.send(b"job" * 1000, "127.0.0.1", port, stall=0.3)
+        t.join(5)
+        self.assertEqual(bytes(got), b"job" * 1000)
+
 
 class Ipp(unittest.TestCase):
     def test_roundtrip(self):
@@ -280,12 +302,39 @@ class Server(unittest.TestCase):
         return httpd, httpd.server_address[1]
 
     @staticmethod
-    def urf():
+    def urf(pages=1):
         g, body = Raster().sample()
         hdr = bytearray(32)
         hdr[0] = 8
         struct.pack_into(">III", hdr, 12, g.shape[1], g.shape[0], 600)
-        return b"UNIRAST\x00" + struct.pack(">I", 1) + bytes(hdr) + bytes(body)
+        return b"UNIRAST\x00" + struct.pack(">I", pages) + (bytes(hdr) + bytes(body)) * pages
+
+    def test_parts(self):
+        """a document goes out as jobs of 1, 2, 4 ... pages; collated copies send them all again"""
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "doc.urf")
+            with open(path, "wb") as f:
+                f.write(self.urf(3))
+            for copies, collate, sheets in ((1, True, [1, 2]), (2, True, [1, 2, 1, 2]), (2, False, [2, 4])):
+                _, parts = printjob.iter_jobs(path, td, "image/urf", copies=copies, collate=collate)
+                self.assertEqual([device.validate(p)[1]["sheets"] for p in parts], sheets)
+
+    def test_cancel_between_parts(self):
+        with tempfile.TemporaryDirectory() as td:
+            printer = server.Printer("127.0.0.1", "test", 0, dry_run=td)
+            self.addCleanup(shutil.rmtree, printer.spool, True)
+            path = os.path.join(td, "doc.urf")
+            with open(path, "wb") as f:
+                f.write(self.urf(3))
+            job = types.SimpleNamespace(id=1, cancel=False, impressions=0, document=path)
+            _, parts = printjob.iter_jobs(path, td, "image/urf")
+
+            def cancel_after_first():
+                for part in parts:
+                    yield part
+                    job.cancel = True
+            state, _ = printer._deliver(job, cancel_after_first())
+            self.assertEqual((state, job.impressions), (server.CANCELED, 1))
 
     def wait(self, port, job_id):
         for _ in range(100):
@@ -302,13 +351,11 @@ class Server(unittest.TestCase):
                 attrs = self.call(port, 0x000B, [])
                 self.assertEqual(attrs.operation, ipp.OK)
                 self.assertIn("image/urf", attrs.values("document-format-supported"))
-                job = self.call(port, 0x0002, [(ipp.MIME, "document-format", ["image/urf"])], self.urf())
+                job = self.call(port, 0x0002, [(ipp.MIME, "document-format", ["image/urf"])], self.urf(3))
                 self.assertEqual(job.operation, ipp.OK)
                 self.assertEqual(self.wait(port, job.get("job-id")), server.COMPLETED)
-                jobs = [f for f in os.listdir(td) if f.endswith(".job")]
-                self.assertEqual(len(jobs), 1)
-                problems, _ = device.validate(read(os.path.join(td, jobs[0])))
-                self.assertEqual(problems, [])
+                jobs = sorted(f for f in os.listdir(td) if f.endswith(".job"))
+                self.assertEqual([device.validate(read(os.path.join(td, f)))[1]["pages"] for f in jobs], [1, 2])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

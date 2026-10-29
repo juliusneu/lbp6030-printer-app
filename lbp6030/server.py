@@ -1,5 +1,6 @@
 """AirPrint / IPP Everywhere printer: a small IPP server with the operations iOS and macOS use, advertised with
 Bonjour, printing through printjob and device. Jobs run one at a time in a worker thread."""
+import concurrent.futures
 import html
 import os
 import queue
@@ -101,7 +102,7 @@ class Job:
         self.state, self.reasons, self.message = PENDING, ["job-incoming"], ""
         self.created, self.processing, self.completed = time.time(), None, None
         self.impressions = 0
-        self.document, self.queued = None, False
+        self.document, self.queued, self.cancel = None, False, False
 
     def value(self, name, default=None):
         tag_values = self.attrs.get(name)
@@ -112,10 +113,12 @@ class Printer:
     def __init__(self, host, name="LBP6030w", port=8631, dry_run=None, spool=None):
         self.host, self.name, self.port, self.dry_run = host, name, port, dry_run
         self.spool = spool or tempfile.mkdtemp(prefix="lbp6030-")
-        self.uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"lbp6030-printer-app:{socket.gethostname()}:{name}"))
+        local = bonjour_host()
+        # stable across restarts and network changes: clients keep the UUID in their queue's address
+        self.uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"lbp6030-printer-app:{local}:{name}"))
         # links clients open themselves (web page, icons): by Bonjour name, since the address a client connected to
         # may be an IPv6 link-local one it cannot use in a link
-        self.web = f"http://{bonjour_host()}:{port}"
+        self.web = f"http://{local}:{port}"
         # PDF where the Quartz renderer exists (macOS): clients then send the document itself instead of pixels
         self.formats = FORMATS + (["application/pdf"] if render.quartz_binary() else [])
         self.started = time.time()
@@ -209,9 +212,8 @@ class Printer:
                 return reply(ipp.OK, [(ipp.JOB, self.job_attributes(job, uri_host, brief=True))])
             if op == "Cancel-Job":
                 with self.lock:
-                    if job.state != PENDING:
+                    if not self._cancel(job):
                         return reply(ipp.NOT_POSSIBLE, message="Job can no longer be canceled.")
-                    self._finish(job, CANCELED, "job-canceled-by-user")
                 return reply(ipp.OK)
             if op == "Close-Job":                # like a last Send-Document without data (PWG 5100.11)
                 if job.document is not None:
@@ -229,8 +231,8 @@ class Printer:
             user = jobwriter.short_name(str(req.get("requesting-user-name") or "anonymous"), 255)
             with self.lock:
                 for j in list(self.jobs.values()):
-                    if j.state == PENDING and j.user == user:
-                        self._finish(j, CANCELED, "job-canceled-by-user")
+                    if j.user == user:
+                        self._cancel(j)
             return reply(ipp.OK)
         if op == "Identify-Printer":
             return reply(ipp.OK)
@@ -252,6 +254,17 @@ class Printer:
             return None
         return reply(ipp.COMPRESSION_NOT_SUPPORTED, [(ipp.UNSUPPORTED, [(ipp.KEYWORD, "compression", [compression])])],
                      message="Unsupported compression.")
+
+    def _cancel(self, job):
+        """under the lock: False if the job has already ended. A job being printed stops before its next part;
+        pages already sent still print."""
+        if job.state == PENDING:
+            self._finish(job, CANCELED, "job-canceled-by-user")
+        elif job.state == PROCESSING:
+            job.cancel, job.reasons = True, ["processing-to-stop-point"]
+        else:
+            return False
+        return True
 
     def _finish(self, job, state, reason, message=""):
         job.state, job.reasons, job.message, job.completed = state, [reason], message, time.time()
@@ -444,12 +457,12 @@ class Printer:
                 self._remove_document(job)
                 continue
             try:
-                ok, message = self._print(job)
-                job.state = COMPLETED if ok else ABORTED
-                job.reasons = ["job-completed-successfully" if ok else "aborted-by-system"]
-                job.message = message
+                state, message = self._print(job)
             except Exception as e:  # noqa: BLE001
-                job.state, job.reasons, job.message = ABORTED, ["aborted-by-system"], f"Error: {e}"
+                state, message = ABORTED, f"Error: {e}"
+            job.state, job.message = state, message
+            job.reasons = [{COMPLETED: "job-completed-successfully", CANCELED: "job-canceled-by-user"}.get(
+                state, "aborted-by-system")]
             job.completed = time.time()
             log(f"job {job.id} '{job.name}': {JOB_STATES[job.state]} {job.message}")
             self.current = None
@@ -474,32 +487,51 @@ class Printer:
         toner_save = job.value("print-quality") == 3
         fit = job.value("print-scaling", "auto") != "none"
         log(f"job {job.id}: {job.format} on {paper} ({mtype}), copies {copies}{'' if collate else ' uncollated'}")
-        data, _ = printjob.make_job(job.document, job.format, paper, mtype, copies, collate, toner_save,
-                                    job_name=job.name, user=job.user, fit=fit, max_sheets=MAX_SHEETS)
-        problems, info = device.validate(data, MAX_SHEETS)
-        if problems:
-            return False, "Job failed validation: " + "; ".join(problems)
-        job.impressions = info["sheets"]
+        with tempfile.TemporaryDirectory() as td:
+            _, parts = printjob.iter_jobs(job.document, td, job.format, paper, mtype, copies, collate, toner_save,
+                                          job_name=job.name, user=job.user, fit=fit, max_sheets=MAX_SHEETS)
+            return self._deliver(job, parts)
+
+    def _deliver(self, job, parts):
+        """each part (a complete printer job) is sent while the next is encoded"""
+        stamp, st, sending, n = time.strftime("%Y%m%d-%H%M%S"), None, None, 0
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            for data in parts:
+                problems, info = device.validate(data, MAX_SHEETS)
+                if problems:
+                    return ABORTED, "Job failed validation: " + "; ".join(problems)
+                if sending:
+                    sending.result()
+                if job.cancel:
+                    return CANCELED, f"Canceled after {job.impressions} sheet(s) were sent."
+                n += 1
+                if self.dry_run:
+                    os.makedirs(self.dry_run, exist_ok=True)
+                    with open(os.path.join(self.dry_run, f"{stamp}-job{job.id}-{n}.job"), "wb") as f:
+                        f.write(data)
+                else:
+                    if st is None:
+                        st = self._refresh()
+                        for _ in range(15):               # give a printer waking from sleep a moment
+                            if st["reachable"]:
+                                break
+                            time.sleep(2)
+                            st = self._refresh()
+                        if not st["reachable"]:
+                            return ABORTED, f"Printer {self.host} is not reachable (switched off?)"
+                    sending = pool.submit(device.send, data, self.host, report=self._set_status)
+                job.impressions += info["sheets"]
+                log(f"job {job.id}: part {n}, {info['sheets']} sheet(s)")
+            if sending:
+                sending.result()
         if self.dry_run:
-            os.makedirs(self.dry_run, exist_ok=True)
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            with open(os.path.join(self.dry_run, f"{stamp}-job{job.id}.job"), "wb") as f:
-                f.write(data)
             shutil.copy(job.document, os.path.join(self.dry_run, f"{stamp}-job{job.id}.input"))
-            return True, f"Dry run: {info['sheets']} sheet(s) written, nothing printed."
-        st = self._refresh()
-        for _ in range(15):                       # give a printer waking from sleep a moment
-            if st["reachable"]:
-                break
-            time.sleep(2)
-            st = self._refresh()
-        if not st["reachable"]:
-            return False, f"Printer {self.host} is not reachable (switched off?)"
-        device.send(data, self.host, report=self._set_status)
+            return COMPLETED, f"Dry run: {job.impressions} sheet(s) in {n} part(s) written, nothing printed."
         if st["pages"] is None:
-            return True, "Sent; the printer reports no page counter, so printing is not confirmed."
-        ok = device.wait_printed(self.host, st["pages"], info["sheets"], self._set_status, timeout=1800)
-        return ok, "" if ok else "Timed out waiting for the printer."
+            return COMPLETED, "Sent; the printer reports no page counter, so printing is not confirmed."
+        if device.wait_printed(self.host, st["pages"], job.impressions, self._set_status, timeout=1800):
+            return COMPLETED, ""
+        return ABORTED, "Timed out waiting for the printer."
 
     def _set_status(self, st):
         if st["reasons"] != self.status.get("reasons"):
