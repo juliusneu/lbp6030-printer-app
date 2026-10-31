@@ -1,7 +1,7 @@
 """Gray pages -> printer job: halftoning (screens), band compression (bandcodec), job writing (jobwriter)."""
 import numpy as np
 
-from . import bandcodec, jobwriter, rows, screens
+from . import bandcodec, jobwriter, native, rows, screens
 from .render import fit_gray
 
 # Band records must stay below 32 KB: the printer silently drops pages with larger bands. Oversized bands are
@@ -20,6 +20,8 @@ def pack2(vals, ls):
 
 
 def _pack(vals, ls, bpp, chunk=512):
+    if native.library() and vals.dtype == np.uint8:
+        return native.pack(np.ascontiguousarray(vals), ls, bpp)
     h, w = vals.shape
     out = np.zeros((h, ls), dtype=np.uint8)
     per = 8 // bpp

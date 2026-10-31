@@ -7,7 +7,7 @@ import functools
 
 import numpy as np
 
-from . import rows
+from . import native, rows
 
 # Nominal ink -> ink sent to the printer. Lifts light grays (otherwise invisible) and keeps white text on
 # dark gray readable.
@@ -152,29 +152,39 @@ def _native(src, rows400, toner_save, thin_boost, chunk):
     m, even = k // 2, (k % 2) == 0
     full_rows, half_rows = np.where(even, 3 * m, 3 * m + 1), np.where(even, 3 * m - 1, 3 * m + 2)
     reach = 2 * 3 + 14                                # split_gray below looks this many rows away
-    tile = offset = None
+    tile, c = native_tile(), native.library()         # levels in C (native/raster.c) or with numpy
+    tidx = np.searchsorted(np.unique(tile), tile)     # threshold index of each place in the tile
+    offset = None
     for k0 in range(0, rows400, chunk):
         k1 = min(rows400, k0 + chunk)
         a, b = max(0, k0 - reach), min(rows400, k1 + reach)
         hi = min(h600, max(full_rows[b - 1], half_rows[k1 - 1]) + 1)       # the source rows used for k0..k1
         lo = min(hi, max(0, min(full_rows[a], half_rows[k0])))
-        win = src(lo, hi)
+        win = np.ascontiguousarray(src(lo, hi))
 
         def rows600(r):                               # source rows, white outside the page
             res = np.full((len(r), w), 255, dtype=np.uint8)
             ok = (r >= 0) & (r < h600)
             res[ok] = win[r[ok] - lo]
             return res
-        full = rows600(full_rows[k0:k1])
-        out = _LUT[(full == 0).view(np.uint8) * 2 + (rows600(half_rows[k0:k1]) == 0)]
-        if ((full > 0) & (full < 255)).any():         # gray: at least half of a pixel (its full source)
-            if tile is None:
-                tile = native_tile()
-                offset = tiled(np.searchsorted(np.unique(tile), tile) << 16, 0, 0, 16, w)   # threshold index * 65536
+        if c:
+            out, gray = native.black4(win, lo, h600, k0, k1, _LUT)
+        else:
+            full = rows600(full_rows[k0:k1])
+            out = _LUT[(full == 0).view(np.uint8) * 2 + (rows600(half_rows[k0:k1]) == 0)]
+            gray = ((full > 0) & (full < 255)).any()
+        if gray:                                      # gray: at least half of a pixel (its full source)
             full = rows600(full_rows[a:b])
             areas, thin = split_gray((full > 0) & (full < 255), (3, 4), (14, 20))
             n = int(round(1.0 / (2 * tiled(tile, k0, 0, min(16, k1 - k0), min(16, w)).min())))
             solid, screened = _native_levels(toner_save, thin_boost, n)
+            if c:
+                native.gray4(win, lo, h600, k0, k1, areas[k0 - a:k1 - a], thin[k0 - a:k1 - a], screened, solid, tidx,
+                             out)
+                yield out
+                continue
+            if offset is None:
+                offset = tiled(tidx << 16, 0, 0, 16, w)   # threshold index * 65536
             for r0 in range(k0, k1, 128):             # 128 rows at a time: index arrays take 8 bytes a pixel
                 r1 = min(k1, r0 + 128)
                 i, o = slice(r0 - a, r1 - a), slice(r0 - k0, r1 - k0)

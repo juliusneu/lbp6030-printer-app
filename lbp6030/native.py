@@ -1,6 +1,6 @@
-"""The band encoder and check (native/bandcodec.c), the raster line decoder and snap_antialiasing (native/raster.c) in
-C, built with the system C compiler on first use. Without a compiler, or with LBP6030_NATIVE=0, bandcodec and render use their Python
-versions; both give the same results."""
+"""The band encoder and check (native/bandcodec.c), and the raster line decoder, snap_antialiasing, the 4 bpp halftone
+levels and packing (native/raster.c) in C, built with the system C compiler on first use. Without a compiler, or with
+LBP6030_NATIVE=0, the Python versions are used; both give the same results."""
 import ctypes
 import os
 import subprocess
@@ -40,6 +40,15 @@ def _build():
     lib.lbp_snap.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int,
                              ctypes.c_int, ctypes.c_void_p]
     lib.lbp_snap.restype = ctypes.c_int
+    lib.lbp_black4.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long,
+                               ctypes.c_void_p, ctypes.c_void_p]
+    lib.lbp_black4.restype = ctypes.c_int
+    lib.lbp_gray4.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long,
+                              ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                              ctypes.c_void_p]
+    lib.lbp_gray4.restype = None
+    lib.lbp_pack.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_long]
+    lib.lbp_pack.restype = None
     return lib
 
 
@@ -97,4 +106,30 @@ def snap(window, y, n, dark, light):
     out = np.empty((n, window.shape[1]), dtype=np.uint8)
     if _lib.lbp_snap(window.ctypes.data, window.shape[0], window.shape[1], y, n, dark, light, out.ctypes.data):
         raise MemoryError("lbp_snap")
+    return out
+
+
+def _ptr(a):
+    assert a.flags.c_contiguous and a.dtype.itemsize == 1
+    return a.ctypes.data
+
+
+def black4(win, lo, h600, k0, k1, lut):
+    """(levels, gray?) for output rows k0..k1 from the source rows lo.. in win: see lbp_black4 in native/raster.c"""
+    out = np.empty((k1 - k0, win.shape[1]), dtype=np.uint8)
+    gray = _lib.lbp_black4(_ptr(win), lo, h600, win.shape[1], k0, k1, _ptr(lut), _ptr(out))
+    return out, bool(gray)
+
+
+def gray4(win, lo, h600, k0, k1, areas, thin, screened, solid, tidx, out):
+    """gray levels into out where areas / thin (rows k0..k1): see lbp_gray4 in native/raster.c"""
+    tidx = np.ascontiguousarray(tidx, dtype=np.uint8)
+    _lib.lbp_gray4(_ptr(win), lo, h600, win.shape[1], k0, k1, _ptr(areas), _ptr(thin), _ptr(screened), _ptr(solid),
+                   _ptr(tidx), _ptr(out))
+
+
+def pack(vals, ls, bpp):
+    """(rows, ls) bytes of the 4 or 2 bpp values: see lbp_pack in native/raster.c"""
+    out = np.empty((vals.shape[0], ls), dtype=np.uint8)
+    _lib.lbp_pack(_ptr(vals), vals.shape[0], vals.shape[1], bpp, _ptr(out), ls)
     return out

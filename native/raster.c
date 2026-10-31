@@ -129,3 +129,67 @@ int lbp_snap(const uint8_t *src, long rows, long w, long y, long n, int dark, in
     free(mem);
     return 0;
 }
+
+/* Source row r of the 4 bpp mode's output row k (screens._native): the row weighted 1 (full) or 1/2 (half); NULL
+   outside the page (white). win holds source rows lo.. */
+static const uint8_t *source_row(const uint8_t *win, long lo, long h600, long w, long k, int full) {
+    long m = k / 2, r = k % 2 ? 3 * m + (full ? 1 : 2) : 3 * m - (full ? 0 : 1);
+    return r >= 0 && r < h600 ? win + (r - lo) * w : NULL;
+}
+
+/* render_native's black levels for output rows k0..k1 into out (screens._black4_python): lut[2 * (full is black) +
+   (half is black)]. Returns 1 if a full row has gray. */
+int lbp_black4(const uint8_t *win, long lo, long h600, long w, long k0, long k1, const uint8_t *lut, uint8_t *out) {
+    uint8_t gray = 0, l0 = lut[0], l1 = lut[1], l2 = lut[2], l3 = lut[3];
+    for (long k = k0; k < k1; k++) {
+        const uint8_t *f = source_row(win, lo, h600, w, k, 1), *h = source_row(win, lo, h600, w, k, 0);
+        uint8_t *o = out + (k - k0) * w;
+        if (f && h)
+            for (long j = 0; j < w; j++)
+                o[j] = f[j] == 0 ? (h[j] == 0 ? l3 : l2) : (h[j] == 0 ? l1 : l0);
+        else if (f || h)
+            for (long j = 0; j < w; j++)
+                o[j] = f ? (f[j] == 0 ? l2 : l0) : (h[j] == 0 ? l1 : l0);
+        else
+            memset(o, l0, w);
+        if (f)
+            for (long j = 0; j < w; j++)
+                gray |= (uint8_t)(f[j] - 1) < 254;
+    }
+    return gray;
+}
+
+/* render_native's gray levels for output rows k0..k1 (screens._gray4_python): where areas, the screened level of the
+   full and half source pixels at the threshold of the pixel's place in the 16 x 16 tile (tidx); where thin, the
+   solid level. */
+void lbp_gray4(const uint8_t *win, long lo, long h600, long w, long k0, long k1, const uint8_t *areas,
+               const uint8_t *thin, const uint8_t *screened, const uint8_t *solid, const uint8_t *tidx, uint8_t *out) {
+    for (long k = k0; k < k1; k++) {
+        const uint8_t *f = source_row(win, lo, h600, w, k, 1), *h = source_row(win, lo, h600, w, k, 0);
+        const uint8_t *a = areas + (k - k0) * w, *t = thin + (k - k0) * w, *ti = tidx + (k % 16) * 16;
+        uint8_t *o = out + (k - k0) * w;
+        for (long j = 0; j < w; j++)
+            if (a[j] | t[j]) {
+                long key = (long)(f ? f[j] : 255) << 8 | (h ? h[j] : 255);
+                o[j] = t[j] ? solid[key] : screened[(long)ti[j % 16] << 16 | key];
+            }
+    }
+}
+
+/* pipeline._pack: rows of w values -> rows of ls bytes, the left pixel in the high bits, bpp 4 or 2 */
+void lbp_pack(const uint8_t *v, long rows, long w, int bpp, uint8_t *out, long ls) {
+    int per = 8 / bpp;
+    for (long y = 0; y < rows; y++) {
+        const uint8_t *s = v + y * w;
+        uint8_t *o = out + y * ls;
+        memset(o, 0, ls);
+        if (bpp == 4)
+            for (long j = 0; j + 1 < w; j += 2)
+                o[j / 2] = (uint8_t)(s[j] << 4) | s[j + 1];
+        else
+            for (long j = 0; j + 3 < w; j += 4)
+                o[j / 4] = (uint8_t)(s[j] << 6) | (uint8_t)(s[j + 1] << 4) | (uint8_t)(s[j + 2] << 2) | s[j + 3];
+        for (long j = w - w % per; j < w; j++)          /* the last pixels of an odd row */
+            o[j / per] |= (uint8_t)(s[j] << (8 - bpp * (j % per + 1)));
+    }
+}

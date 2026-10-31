@@ -254,6 +254,24 @@ class Rows(unittest.TestCase):
             for mode in ("cw", "ccw", "auto"):
                 self.assertTrue(np.array_equal(rows.whole(render.orient_rows(g.T, mode)), render.orient(g.T, mode)))
 
+    @unittest.skipUnless(native.library(), "no C compiler")
+    def test_c_halftone_matches_python(self):
+        """the 4 bpp levels and the packing in C give exactly what the numpy reference gives"""
+        rng = np.random.default_rng(4)
+        for trial in range(60):
+            h, w = int(rng.integers(1, 700)), int(rng.integers(1, 90))
+            g = rng.choice([0, 0, 1, 30, 128, 200, 254, 255, 255, 255], (h, w)).astype(np.uint8)
+            if trial % 3 == 0:
+                g[rng.random((h, w)) < 0.6] = int(rng.integers(1, 255))         # gray areas
+            rows400, ls = max(1, h * 2 // 3 + int(rng.integers(-2, 3))), ((w * 4 + 31) // 32) * 4
+            res = []
+            for lib in (native.library(), False):
+                with mock.patch.object(native, "_lib", lib):
+                    v = screens.render_native(g, rows400, trial % 2 == 1, 0.25, 64)
+                    res.append((v, pipeline.pack4(v, ls + 4), pipeline.pack2(v & 3, (w * 2 + 31) // 32 * 4)))
+            for a, b in zip(*res):
+                self.assertTrue(np.array_equal(a, b))
+
     def test_raster_pages_as_rows(self):
         """URF pages decoded a few rows at a time are the pages decoded whole; pages not taken are skipped"""
         rng = np.random.default_rng(6)
