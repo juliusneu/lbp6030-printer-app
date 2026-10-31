@@ -251,8 +251,6 @@ class Rows(unittest.TestCase):
                 page = f(rows.Page(g.shape, (g[y:y + step] for y in range(0, h, step))))
                 self.assertIsInstance(page, rows.Page)
                 self.assertTrue(np.array_equal(rows.whole(page), f(g)))
-            for mode in ("cw", "ccw", "auto"):
-                self.assertTrue(np.array_equal(rows.whole(render.orient_rows(g.T, mode)), render.orient(g.T, mode)))
 
     @unittest.skipUnless(native.library(), "no C compiler")
     def test_c_halftone_matches_python(self):

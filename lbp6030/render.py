@@ -30,7 +30,7 @@ def _pgm_header(data):
                 i += 1
             continue
         j = i
-        while not data[j:j + 1].isspace():
+        while j < len(data) and not data[j:j + 1].isspace():
             j += 1
         fields.append(int(data[i:j]))
         i = j
@@ -41,12 +41,33 @@ def _pgm_header(data):
 
 
 def read_pgm(path):
-    """the pixels of a binary PGM file, mapped from it (pages of the file are read as they are used, and are not
-    the process's own memory); the file may be removed once this returns"""
     with open(path, "rb") as f:
-        data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        data = f.read()
     w, h, i = _pgm_header(data)
-    return np.frombuffer(memoryview(data)[i:i + w * h], dtype=np.uint8).reshape(h, w)
+    return np.frombuffer(memoryview(data)[i:i + w * h], dtype=np.uint8).reshape(h, w)     # no copy of the pixels
+
+
+def pgm_rows(path):
+    """a binary PGM file as a rows.Page, read a block of rows at a time as they are taken. The file is removed; it
+    stays readable until the page is read. (Not mapped: macOS writes a fresh file to disk to map it.)"""
+    f = open(path, "rb")
+    try:
+        w, h, i = _pgm_header(f.read(4096))
+        f.seek(i)
+    except BaseException:
+        f.close()
+        raise
+    finally:
+        os.remove(path)
+
+    def blocks():
+        with f:
+            for y in range(0, h, rows.BLOCK):
+                b = np.empty((min(rows.BLOCK, h - y), w), dtype=np.uint8)
+                if f.readinto(b) != b.nbytes:
+                    raise ValueError("PGM file cut off")
+                yield b
+    return rows.Page((h, w), blocks())
 
 
 def orient(bits, mode="auto"):
@@ -55,19 +76,6 @@ def orient(bits, mode="auto"):
     if mode == "none" or (mode == "auto" and bits.shape[1] <= bits.shape[0]):
         return bits
     return np.rot90(rows.whole(bits), -1 if mode == "cw" else 1).copy()
-
-
-def orient_rows(bits, mode="auto"):
-    """orient for an array, as a rows.Page: a turned page is made from strips of its columns, a block of rows at a
-    time (for a rendered page, mapped from its file)"""
-    if mode == "none" or (mode == "auto" and bits.shape[1] <= bits.shape[0]):
-        return rows.page(bits)
-    (h, w), step = bits.shape, rows.BLOCK
-    if mode == "cw":                                  # row i of the turned page: column i, bottom to top
-        strips = (np.rot90(bits[:, i:i + step], -1).copy() for i in range(0, w, step))
-    else:                                             # column w - 1 - i, top to bottom
-        strips = (np.rot90(bits[:, max(0, w - i - step):w - i], 1).copy() for i in range(0, w, step))
-    return rows.Page((w, h), strips)
 
 
 def fit_gray(gray, w, h, centre=False):
@@ -145,27 +153,42 @@ def pdf_page_sizes(pdf, renderer="auto"):
     return [sizes[n][::-1] if turned.get(n) else sizes[n] for n in sorted(sizes)]
 
 
-def render_pdf_page(pdf, tmpdir, renderer, number, dpi=600.0):
-    """one page (1-based) as an 8-bit gray array; its PGM file is removed once read"""
+def _render_pdf(pdf, tmpdir, renderer, number, dpi, rotate="none"):
+    """one page (1-based) rendered to a PGM file in tmpdir -> its path. rotate (Quartz only): turned as orient does."""
     prefix = os.path.join(tmpdir, "page")
     if _renderer(renderer) == "quartz":
-        subprocess.run([quartz_binary(), pdf, prefix, f"{dpi:.4f}", "--pages", f"{number}-{number}"], check=True)
+        subprocess.run([quartz_binary(), pdf, prefix, f"{dpi:.4f}", "--pages", f"{number}-{number}"]
+                       + ([] if rotate == "none" else ["--turn", rotate]), check=True)
     else:
         subprocess.run(["pdftoppm", "-f", str(number), "-l", str(number), "-r", f"{dpi:.4f}", "-gray", "-aa", "no",
                         "-aaVector", "no", pdf, prefix], check=True)
     files = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if f.startswith("page") and f.endswith(".pgm")]
     if len(files) != 1:
         raise ValueError(f"page {number} did not render")
+    return files[0]
+
+
+def render_pdf_page(pdf, tmpdir, renderer, number, dpi=600.0):
+    """one page (1-based) as an 8-bit gray array; its PGM file is removed once read"""
+    path = _render_pdf(pdf, tmpdir, renderer, number, dpi)
     try:
-        return read_pgm(files[0])
+        return read_pgm(path)
     finally:
-        os.remove(files[0])
+        os.remove(path)
+
+
+def _pdf_page(pdf, tmpdir, renderer, number, dpi, rotate):
+    """one page as a rows.Page, oriented (orient): the Quartz helper turns it as it writes the file, which is read a
+    few rows at a time"""
+    if _renderer(renderer) == "quartz":
+        return pgm_rows(_render_pdf(pdf, tmpdir, renderer, number, dpi, rotate))
+    return rows.page(orient(render_pdf_page(pdf, tmpdir, renderer, number, dpi), rotate))
 
 
 def iter_pdf(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True, page_ranges=None):
     """Render, rotate and shrink to fit if a page is larger than the paper (never enlarge). Page sizes come first,
     so the count is known before anything is rendered; each page is rendered when the generator gets to it, and
-    comes as a rows.Page read from its mapped file. Returns (page count, page generator, scale)."""
+    comes as a rows.Page. Returns (page count, page generator, scale)."""
     sizes = pdf_page_sizes(pdf, renderer)
     numbers = [n for n in range(1, len(sizes) + 1) if selected(n, page_ranges)]
     pixels = []
@@ -177,7 +200,7 @@ def iter_pdf(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True, p
     if not fit or scale >= 0.99:
         scale = 1.0
     dpi = 600.0 if scale == 1.0 else 600.0 * scale * 0.999
-    return len(numbers), (orient_rows(render_pdf_page(pdf, tmpdir, renderer, n, dpi), rotate) for n in numbers), scale
+    return len(numbers), (_pdf_page(pdf, tmpdir, renderer, n, dpi, rotate) for n in numbers), scale
 
 
 # Raster and image input. PWG Raster (PWG 5102.4): "RaS2" + 1796-byte page headers. Apple Raster: "UNIRAST".
