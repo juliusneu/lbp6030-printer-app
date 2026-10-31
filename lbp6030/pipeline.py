@@ -29,18 +29,11 @@ def encode_page(raster, ls, param=jobwriter.PARAM_4BPP, max_stream=MAX_BAND_STRE
     """(rows, ls) raster bytes -> band records (y, height, stream, last)"""
     enc = bandcodec.BandEncoder(param)
     heights = jobwriter.band_heights(raster.shape[0], ls, chunk=chunk)
-    todo, y = [], 0                        # (y, height, last) of the bands to encode, the next one last
+    recs, y = [], 0
     for i, h in enumerate(heights):
-        todo.insert(0, (y, h, i == len(heights) - 1))
+        recs += [(y + dy, hh, s, last) for dy, hh, s, last in
+                 enc.encode_fitted(raster[y:y + h].tobytes(), ls, h, i == len(heights) - 1, max_stream)]
         y += h
-    recs = []
-    while todo:
-        y, h, last = todo.pop()
-        stream = enc.encode(raster[y:y + h].tobytes(), ls, h, last)
-        if len(stream) > max_stream and h > 1:
-            todo += [(y + h // 2, h - h // 2, last), (y, h // 2, False)]
-        else:
-            recs.append((y, h, stream, last))
     return recs
 
 

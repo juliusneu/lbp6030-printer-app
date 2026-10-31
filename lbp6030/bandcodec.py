@@ -60,16 +60,28 @@ def run_lengths(a, dvals, ls):
     """run[i, p] = number of bytes from p on that equal the bytes dvals[i] back, within p's row and the band,
     at most MAX_COUNT"""
     n = len(a)
-    eq = np.zeros((len(dvals), n), dtype=bool)
+    k, lines = len(dvals), n // ls
+    eq = np.zeros((k, lines, ls + 1), dtype=bool)      # column ls is never equal: it ends every row
+    e = np.empty(n, dtype=bool)
     for i, d in enumerate(dvals):
         if 0 < d < n:
-            np.equal(a[d:], a[:n - d], out=eq[i, d:])
-    t = np.int16 if ls < 1 << 15 else np.int32
-    col = np.arange(ls, dtype=t)
-    stop = np.where(eq.reshape(-1, ls), t(ls), col)          # column of the first mismatch at or after p
-    run = np.minimum.accumulate(stop[:, ::-1], axis=1)[:, ::-1]
-    run -= col
-    return np.minimum(run.reshape(len(dvals), n), MAX_COUNT)
+            e[:d] = False
+            np.equal(a[d:], a[:n - d], out=e[d:])
+            eq[i, :, :ls] = e.reshape(lines, ls)
+    stop = np.flatnonzero(~eq.reshape(-1)).astype(np.int32)
+    run = np.repeat(stop, np.diff(stop, prepend=np.int32(-1)))     # the first unequal byte at or after each one
+    run -= np.arange(len(run), dtype=np.int32)
+    return np.minimum(run.reshape(k, lines, ls + 1)[:, :, :ls].reshape(k, n), MAX_COUNT)
+
+
+def _close(out, acc, nacc, last):
+    """the stream so far (bytes in out, nacc bits in acc) with the end of band (and page) marker"""
+    acc, nacc = (acc << 10) | (OP["END"][0] << 2 | END_BAND), nacc + 10
+    k = -nacc % 32                                    # pad to 32 bits with ones
+    acc, nacc = (acc << k) | ((1 << k) - 1), nacc + k
+    if last:
+        acc, nacc = (acc << 32) | ((OP["END"][0] << 2 | END_PAGE) << 22) | ((1 << 22) - 1), nacc + 32
+    return (bytes(out) + acc.to_bytes(nacc // 8, "big")).translate(XOR_TABLE)
 
 
 class BandEncoder:
@@ -78,7 +90,28 @@ class BandEncoder:
 
     def encode(self, band, ls, lines, last):
         """band: ls * lines raster bytes -> compressed data (without the band record around it)"""
+        return self._heads(bytes(band), ls, lines, last)[lines]
+
+    def encode_fitted(self, band, ls, lines, last, max_stream):
+        """encode, and split the band into halves (and those again) while its stream is longer than max_stream:
+        [(first row, rows, stream, last)]"""
         data = bytes(band)
+        return self._fit(data, ls, 0, lines, last, max_stream, self._heads(data, ls, lines, last, max_stream))
+
+    def _fit(self, data, ls, y, h, last, max_stream, heads):
+        """rows y .. y + h of the band; heads: their streams from _heads, as far as known. The first half of a band
+        is encoded exactly like the start of the band, so its stream comes from the same pass."""
+        s = heads.get(h)
+        if s is not None and (len(s) <= max_stream or h == 1):
+            return [(y, h, s, last)]
+        half = h // 2
+        second = self._heads(data[(y + half) * ls:(y + h) * ls], ls, h - half, last, max_stream)
+        return (self._fit(data, ls, y, half, False, max_stream, heads)
+                + self._fit(data, ls, y + half, h - half, last, max_stream, second))
+
+    def _heads(self, data, ls, lines, last, limit=None):
+        """{rows: stream} of the band and of its first lines // 2, lines // 4, ... rows as bands of their own. Once
+        the stream is longer than limit bytes, encoding stops: the longer bands are left out."""
         a = np.frombuffer(data, dtype=np.uint8)
         if len(a) != ls * lines:
             raise ValueError("band size does not match ls * lines")
@@ -109,42 +142,45 @@ class BandEncoder:
         out = bytearray()
         acc = nacc = state = 0
         stash = []                    # bytes written in this band, most recent first
-        p, n = 0, len(data)
-        while p < n:
-            length = lv[p]
-            if length >= MIN_COPY:
-                codes, state = table[state][wv[p]]
-                if length >= 128:
-                    v, nb = PF_CODE[length >> 7]
-                    acc = (acc << nb) | v
-                    nacc += nb
-                v, nb = codes[length & 127]
-                p += length
-            else:
-                b = data[p]
-                if b in stash:
-                    i = stash.index(b)
-                    v, nb = RB_CODE[i]
-                    del stash[i]
+        p = 0
+        firsts = {lines >> j for j in range(1, lines.bit_length())}
+        heads = {}
+        for r in range(1, lines + 1):                         # rows; tokens never cross one
+            end = r * ls
+            while p < end:
+                length = lv[p]
+                if length >= MIN_COPY:
+                    codes, state = table[state][wv[p]]
+                    if length >= 128:
+                        v, nb = PF_CODE[length >> 7]
+                        acc = (acc << nb) | v
+                        nacc += nb
+                    v, nb = codes[length & 127]
+                    p += length
                 else:
-                    v, nb = OP["ZB"] if b == 0 else BY_CODE[b]
-                    if len(stash) == 16:
-                        stash.pop()
-                stash.insert(0, b)
-                p += 1
-            acc = (acc << nb) | v
-            nacc += nb
-            if nacc >= 32:
-                nacc -= 32
-                out += (acc >> nacc).to_bytes(4, "big")
-                acc &= (1 << nacc) - 1
-        acc, nacc = (acc << 10) | (OP["END"][0] << 2 | END_BAND), nacc + 10
-        k = -nacc % 32                                    # pad to 32 bits with ones
-        acc, nacc = (acc << k) | ((1 << k) - 1), nacc + k
-        if last:
-            acc, nacc = (acc << 32) | ((OP["END"][0] << 2 | END_PAGE) << 22) | ((1 << 22) - 1), nacc + 32
-        out += acc.to_bytes(nacc // 8, "big")
-        return bytes(out).translate(XOR_TABLE)
+                    b = data[p]
+                    if b in stash:
+                        i = stash.index(b)
+                        v, nb = RB_CODE[i]
+                        del stash[i]
+                    else:
+                        v, nb = OP["ZB"] if b == 0 else BY_CODE[b]
+                        if len(stash) == 16:
+                            stash.pop()
+                    stash.insert(0, b)
+                    p += 1
+                acc = (acc << nb) | v
+                nacc += nb
+                if nacc >= 32:
+                    nacc -= 32
+                    out += (acc >> nacc).to_bytes(4, "big")
+                    acc &= (1 << nacc) - 1
+            if r in firsts:
+                heads[r] = _close(out, acc, nacc, False)
+            if limit is not None and r < lines and len(out) > limit:
+                return heads
+        heads[lines] = _close(out, acc, nacc, last)
+        return heads
 
 
 # check_band validates jobs before they are sent; decode_band, which builds the raster, is used by the tests.
