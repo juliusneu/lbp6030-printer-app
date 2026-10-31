@@ -68,16 +68,22 @@ def library():
 
 def _ptr(a):
     """the address of a C-contiguous array of bytes"""
-    assert a.flags.c_contiguous and a.dtype.itemsize == 1
+    _need(a.flags.c_contiguous and a.dtype.itemsize == 1, "a C-contiguous byte array")
     return a.ctypes.data
+
+
+def _need(ok, what):
+    """the C functions trust their arguments: check them here"""
+    if not ok:
+        raise ValueError(f"native: needs {what}")
 
 
 def encode(data, ls, lines, last, param, out=None):
     """the stream of a band (data: bytes or a uint8 array, ls * lines); out: a ctypes buffer to use if it is large
     enough. -> (stream, the buffer used)"""
     src = np.frombuffer(data, dtype=np.uint8) if isinstance(data, bytes) else data
-    if src.size != ls * lines or ls < 1 or lines < 1 or len(param) != 8:      # the C function trusts its sizes
-        raise ValueError("band size does not match ls * lines")
+    _need(src.size == ls * lines and ls >= 1 and lines >= 1 and len(param) == 8,
+          "ls * lines bytes and an 8-byte parameter block")
     cap = 2 * src.size + 64                                       # at most 12 bits per byte, plus the end
     if out is None or len(out) < cap:
         out = ctypes.create_string_buffer(cap)
@@ -98,6 +104,7 @@ def check(stream, ls, lines, param):
 def unpack(data, pos, line_bytes, bpp, urf, out, count):
     """(position after count lines or -1, repeats left over): see lbp_unpack in native/raster.c; out: a C-contiguous
     uint8 array of count * line_bytes bytes, or None"""
+    _need(out is None or out.size == count * line_bytes, "count * line_bytes bytes for the rows")
     src = np.frombuffer(data, dtype=np.uint8)
     left = ctypes.c_long(0)
     pos = _lib.lbp_unpack(src.ctypes.data, len(src), pos, line_bytes, bpp, 1 if urf else 0,
@@ -107,14 +114,26 @@ def unpack(data, pos, line_bytes, bpp, urf, out, count):
 
 def snap(window, y, n, dark, light):
     """rows y..y+n of a window of rows (a C-contiguous uint8 array) snapped: see lbp_snap in native/raster.c"""
+    _need(window.ndim == 2 and 0 <= y and n >= 0 and y + n <= window.shape[0], "rows y..y+n of the window")
     out = np.empty((n, window.shape[1]), dtype=np.uint8)
     if _lib.lbp_snap(_ptr(window), window.shape[0], window.shape[1], y, n, dark, light, _ptr(out)):
         raise MemoryError("lbp_snap")
     return out
 
 
+def _window4(win, lo, h600, k0, k1):
+    """win (source rows lo..) holds every row of the page that the 4 bpp output rows k0..k1 use"""
+    m0, m1 = k0 // 2, (k1 - 1) // 2
+    first = max(0, 3 * m0 - 1 if k0 % 2 == 0 else 3 * m0 + 1)
+    last = min(h600 - 1, 3 * m1 if (k1 - 1) % 2 == 0 else 3 * m1 + 2)
+    _need(win.ndim == 2 and 0 <= k0 < k1 and (first > last or lo <= first and last < lo + win.shape[0]),
+          "the source rows of the output rows")
+
+
 def black4(win, lo, h600, k0, k1, lut):
     """(levels, gray?) for output rows k0..k1 from the source rows lo.. in win: see lbp_black4 in native/raster.c"""
+    _window4(win, lo, h600, k0, k1)
+    _need(lut.size == 4, "4 levels")
     out = np.empty((k1 - k0, win.shape[1]), dtype=np.uint8)
     gray = _lib.lbp_black4(_ptr(win), lo, h600, win.shape[1], k0, k1, _ptr(lut), _ptr(out))
     return out, bool(gray)
@@ -122,6 +141,10 @@ def black4(win, lo, h600, k0, k1, lut):
 
 def gray4(win, lo, h600, k0, k1, areas, thin, screened, solid, tidx, out):
     """gray levels into out where areas / thin (rows k0..k1): see lbp_gray4 in native/raster.c"""
+    _window4(win, lo, h600, k0, k1)
+    rows = (k1 - k0, win.shape[1])
+    _need(areas.shape == thin.shape == out.shape == rows and screened.size == 16 * 65536 and solid.size == 65536
+          and tidx.shape == (16, 16), "masks and levels of the chunk's size, 16 x 65536 + 65536 levels, a 16 x 16 tile")
     tidx = np.ascontiguousarray(tidx, dtype=np.uint8)
     _lib.lbp_gray4(_ptr(win), lo, h600, win.shape[1], k0, k1, _ptr(areas), _ptr(thin), _ptr(screened), _ptr(solid),
                    _ptr(tidx), _ptr(out))
@@ -129,6 +152,7 @@ def gray4(win, lo, h600, k0, k1, areas, thin, screened, solid, tidx, out):
 
 def pack(vals, ls, bpp):
     """(rows, ls) bytes of the 4 or 2 bpp values: see lbp_pack in native/raster.c"""
+    _need(vals.ndim == 2 and bpp in (2, 4) and ls * 8 >= vals.shape[1] * bpp, "rows of ls bytes or more")
     out = np.empty((vals.shape[0], ls), dtype=np.uint8)
     _lib.lbp_pack(_ptr(vals), vals.shape[0], vals.shape[1], bpp, _ptr(out), ls)
     return out
@@ -136,6 +160,8 @@ def pack(vals, ls, bpp):
 
 def split_gray(g, thin_r, near_r, y, n):
     """(areas, thin) for rows y..y+n of a window of gray rows: see lbp_split_gray in native/raster.c"""
+    _need(g.ndim == 2 and 0 <= y and n >= 0 and y + n <= g.shape[0] and min(thin_r + near_r) >= 0,
+          "rows y..y+n of the window, radii >= 0")
     areas, thin = (np.empty((n, g.shape[1]), dtype=bool) for _ in range(2))
     if _lib.lbp_split_gray(_ptr(g), g.shape[0], g.shape[1], thin_r[0], thin_r[1], near_r[0], near_r[1], y, n,
                            _ptr(areas), _ptr(thin)):
