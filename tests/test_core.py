@@ -17,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from lbp6030 import (bandcodec, decode, device, ipp, jobwriter, media, native, pipeline, printjob,  # noqa: E402
-                     render, server, worker)
+                     render, rows, screens, server, worker)
 
 
 def read(path):
@@ -222,6 +222,24 @@ class Raster(unittest.TestCase):
                         res.append((pos, left if pos >= 0 else 0, None if rows_out is None or pos < 0
                                     else rows_out.tobytes()))
                     self.assertEqual(res[0], res[1])
+
+
+class Rows(unittest.TestCase):
+    def test_pages_match_arrays(self):
+        """a page given a few rows at a time (rows.Page, blocks of any size) gives what the whole array gives"""
+        rng = np.random.default_rng(2)
+        for trial in range(12):
+            h, w = int(rng.integers(1, 900)), int(rng.integers(16, 70))
+            g = rng.choice([0, 0, 30, 128, 200, 240, 255, 255, 255], (h, w)).astype(np.uint8)
+            step = int(rng.integers(1, 300))
+            for f in (lambda p: screens.render_native(p, max(1, h * 2 // 3)), screens.render_600_2bpp,
+                      lambda p: render.fit_gray(p, w + 2, max(1, h - 3)),
+                      lambda p: render.fit_gray(p, w + 9, h + 4, centre=True)):
+                page = f(rows.Page(g.shape, (g[y:y + step] for y in range(0, h, step))))
+                self.assertIsInstance(page, rows.Page)
+                self.assertTrue(np.array_equal(rows.whole(page), f(g)))
+            for mode in ("cw", "ccw", "auto"):
+                self.assertTrue(np.array_equal(rows.whole(render.orient_rows(g.T, mode)), render.orient(g.T, mode)))
 
 
 class Media(unittest.TestCase):

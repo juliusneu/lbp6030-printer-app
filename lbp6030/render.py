@@ -9,7 +9,7 @@ import sys
 
 import numpy as np
 
-from . import native
+from . import native, rows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUARTZ_SRC = os.path.join(HERE, "..", "quartz", "quartz_render.swift")
@@ -41,37 +41,67 @@ def _pgm_header(data):
 
 
 def read_pgm(path):
+    """the pixels of a binary PGM file, mapped from it (pages of the file are read as they are used, and are not
+    the process's own memory); the file may be removed once this returns"""
     with open(path, "rb") as f:
-        data = f.read()
+        data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
     w, h, i = _pgm_header(data)
-    return np.frombuffer(memoryview(data)[i:i + w * h], dtype=np.uint8).reshape(h, w)     # no copy of the pixels
+    return np.frombuffer(memoryview(data)[i:i + w * h], dtype=np.uint8).reshape(h, w)
 
 
 def orient(bits, mode="auto"):
     """Rotate a landscape page onto the portrait sheet, 90 degrees counter-clockwise.
-    auto: only if wider than tall; ccw / cw: always; none: never."""
+    auto: only if wider than tall; ccw / cw: always; none: never. A rows.Page is made whole to be turned."""
     if mode == "none" or (mode == "auto" and bits.shape[1] <= bits.shape[0]):
         return bits
-    return np.rot90(bits, -1 if mode == "cw" else 1).copy()
+    return np.rot90(rows.whole(bits), -1 if mode == "cw" else 1).copy()
+
+
+def orient_rows(bits, mode="auto"):
+    """orient for an array, as a rows.Page: a turned page is made from strips of its columns, a block of rows at a
+    time (for a rendered page, mapped from its file)"""
+    if mode == "none" or (mode == "auto" and bits.shape[1] <= bits.shape[0]):
+        return rows.page(bits)
+    (h, w), step = bits.shape, rows.BLOCK
+    if mode == "cw":                                  # row i of the turned page: column i, bottom to top
+        strips = (np.rot90(bits[:, i:i + step], -1).copy() for i in range(0, w, step))
+    else:                                             # column w - 1 - i, top to bottom
+        strips = (np.rot90(bits[:, max(0, w - i - step):w - i], 1).copy() for i in range(0, w, step))
+    return rows.Page((w, h), strips)
 
 
 def fit_gray(gray, w, h, centre=False):
     """Crop / pad (white) a page to exactly w x h; centre=True centres a smaller page. A page of that size is
-    returned as it is."""
-    if gray.shape == (h, w) and gray.dtype == np.uint8:
+    returned as it is; an array gives an array, a rows.Page a rows.Page."""
+    if gray.shape == (h, w) and (isinstance(gray, rows.Page) or gray.dtype == np.uint8):
         return gray
-    if centre and gray.shape[0] <= h and gray.shape[1] <= w:
-        out = np.full((h, w), 255, dtype=np.uint8)
-        y0, x0 = (h - gray.shape[0]) // 2, (w - gray.shape[1]) // 2
-        out[y0:y0 + gray.shape[0], x0:x0 + gray.shape[1]] = gray
-        return out
-    if (gray.shape[0] > h and (gray[h:, :] < 255).any()) or (gray.shape[1] > w and (gray[:, w:] < 255).any()):
-        print(f"WARNING: page {gray.shape[1]}x{gray.shape[0]} px is larger than the sheet {w}x{h} px "
-              f"and has content outside it; it will be cropped", file=sys.stderr)
-    out = np.full((h, w), 255, dtype=np.uint8)
-    hh, ww = min(h, gray.shape[0]), min(w, gray.shape[1])
-    out[:hh, :ww] = gray[:hh, :ww]
-    return out
+    gh, gw = gray.shape
+    y0 = x0 = 0
+    if centre and gh <= h and gw <= w:
+        y0, x0 = (h - gh) // 2, (w - gw) // 2
+    src = rows.Window(gray)
+    view = y0 == x0 == 0 and gh >= h and gw >= w and getattr(gray, "dtype", np.uint8) == np.uint8
+
+    def blocks():
+        outside = False                               # content outside the sheet, which is cropped
+        for r0 in range(0, h, rows.BLOCK):
+            r1 = min(h, r0 + rows.BLOCK)
+            a, b = max(0, r0 - y0), min(gh, r1 - y0)  # its source rows
+            s = src(a, b) if a < b else None
+            outside = outside or (s is not None and gw > w and (s[:, w:] < 255).any())
+            if r1 == h and gh > h:
+                outside = outside or any((src(t, t + rows.BLOCK) < 255).any() for t in range(h, gh, rows.BLOCK))
+            if r1 == h and outside:
+                print(f"WARNING: page {gw}x{gh} px is larger than the sheet {w}x{h} px "
+                      f"and has content outside it; it will be cropped", file=sys.stderr)
+            if view:
+                yield s[:, :w]
+                continue
+            out = np.full((r1 - r0, w), 255, dtype=np.uint8)
+            if s is not None:
+                out[a + y0 - r0:b + y0 - r0, x0:x0 + min(gw, w)] = s[:, :w]
+            yield out
+    return rows.like(gray, rows.Page((h, w), blocks()))
 
 
 def quartz_binary():
@@ -134,8 +164,8 @@ def render_pdf_page(pdf, tmpdir, renderer, number, dpi=600.0):
 
 def iter_pdf(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True, page_ranges=None):
     """Render, rotate and shrink to fit if a page is larger than the paper (never enlarge). Page sizes come first,
-    so the count is known before anything is rendered; each page is rendered when the generator gets to it.
-    Returns (page count, page generator, scale)."""
+    so the count is known before anything is rendered; each page is rendered when the generator gets to it, and
+    comes as a rows.Page read from its mapped file. Returns (page count, page generator, scale)."""
     sizes = pdf_page_sizes(pdf, renderer)
     numbers = [n for n in range(1, len(sizes) + 1) if selected(n, page_ranges)]
     pixels = []
@@ -147,7 +177,7 @@ def iter_pdf(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True, p
     if not fit or scale >= 0.99:
         scale = 1.0
     dpi = 600.0 if scale == 1.0 else 600.0 * scale * 0.999
-    return len(numbers), (orient(render_pdf_page(pdf, tmpdir, renderer, n, dpi), rotate) for n in numbers), scale
+    return len(numbers), (orient_rows(render_pdf_page(pdf, tmpdir, renderer, n, dpi), rotate) for n in numbers), scale
 
 
 # Raster and image input. PWG Raster (PWG 5102.4): "RaS2" + 1796-byte page headers. Apple Raster: "UNIRAST".
@@ -349,8 +379,8 @@ def fit_to_paper(gray, paper_w, paper_h, rotate="auto", fit=True):
 def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto", rotate="auto", fit=True,
                   page_ranges=None, max_pages=None):
     """any supported input -> (page count, generator of 8-bit gray pages at the paper size, 600x600 dpi). Pages are
-    produced one at a time; page_ranges ([(first, last)], 1-based) selects pages. Raster without a page count is
-    counted first, up to just over max_pages."""
+    produced one at a time, as arrays or rows.Pages; page_ranges ([(first, last)], 1-based) selects pages. Raster
+    without a page count is counted first, up to just over max_pages."""
     with open(path, "rb") as f:
         head = f.read(8)
     ct = (content_type or "").split(";")[0].strip().lower()
