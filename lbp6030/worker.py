@@ -18,6 +18,7 @@ import tempfile
 from . import jobwriter
 
 PAGE_TIMEOUT = 600                        # seconds the worker may take for one page
+MAX_FRAME = 64 << 20                      # a page of the largest paper, compressed, is far smaller
 
 
 def main(params):
@@ -78,15 +79,17 @@ class Worker:
             raise
 
     def _read(self, n):
-        buf = bytearray()
-        while len(buf) < n:
+        """n bytes, fewer at the end of the output; read into one buffer of that size (pieces are large, and each
+        copy of one is memory the allocator keeps)"""
+        buf, got = bytearray(n), 0
+        while got < n:
             if not select.select([self.proc.stdout], [], [], PAGE_TIMEOUT)[0]:
                 raise TimeoutError(f"the worker process gave no answer for {PAGE_TIMEOUT} s")
-            chunk = os.read(self.proc.stdout.fileno(), min(n - len(buf), 1 << 20))
-            if not chunk:
-                break
-            buf += chunk
-        return bytes(buf)
+            k = os.readv(self.proc.stdout.fileno(), [memoryview(buf)[got:]])
+            if not k:
+                return buf[:got]
+            got += k
+        return buf
 
     def _frame(self):
         """(kind, payload), or (None, b"") at the end of the output"""
@@ -94,6 +97,8 @@ class Worker:
         if len(head) < 5:
             return None, b""
         n = struct.unpack(">I", head[1:])[0]
+        if n > MAX_FRAME:
+            return b"!", b""              # not a piece the worker writes: treated as unexpected output
         payload = self._read(n)
         if len(payload) < n:
             return None, b""              # cut off: the worker died while writing
@@ -108,9 +113,9 @@ class Worker:
             return self.proc.returncode
 
     def pieces(self, cancelled=lambda: False):
-        """(bytes, sheets) as the worker sends them. Once cancelled() is true, nothing more is forwarded. Whenever
-        forwarding ends while a job is open on the printer (cancel, an error, a dead or hung worker), that job is
-        ended with a trailer that counts the pages so far; then the error, if any, is raised."""
+        """(bytes-like, sheets) as the worker sends them. Once cancelled() is true, nothing more is forwarded.
+        Whenever forwarding ends while a job is open on the printer (cancel, an error, a dead or hung worker), that
+        job is ended with a trailer that counts the pages so far; then the error, if any, is raised."""
         size = sheets = 0                 # of the job open on the printer
         error, done = None, False
         while True:
@@ -124,7 +129,7 @@ class Worker:
                     break
                 n = struct.unpack(">I", payload[:4])[0]
                 size, sheets = (size + len(payload) - 4, sheets + n) if kind == b"P" else (0, 0)
-                yield payload[4:], n
+                yield memoryview(payload)[4:], n
                 continue
             if kind == b"X":
                 error = ValueError(payload.decode("utf-8", "replace"))
