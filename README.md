@@ -75,7 +75,7 @@ IPP client (iPhone, Mac) -> server.py: IPP operations, Bonjour (dns-sd), one job
   ipp.py        IPP message format
   render.py     page -> 8-bit gray at 600 dpi (Quartz for PDF, PWG/Apple Raster readers)
   screens.py    black stays solid, grays get a halftone screen and tone curve
-  bandcodec.py  band compression
+  bandcodec.py  band compression (in C from native/bandcodec.c, built on first use; Python if no compiler)
   jobwriter.py  print job
   device.py     check the job, send it to TCP 9100, follow the printer over SNMP
 ```

@@ -7,6 +7,8 @@ import re
 
 import numpy as np
 
+from . import native
+
 XOR = 0x43
 MAX_COUNT = 127 * 128 + 127          # longest copy: PREFIX 127 + count 127
 MIN_COPY = 2
@@ -90,13 +92,33 @@ class BandEncoder:
 
     def encode(self, band, ls, lines, last):
         """band: ls * lines raster bytes -> compressed data (without the band record around it)"""
+        data = bytes(band)
+        if len(data) != ls * lines:
+            raise ValueError("band size does not match ls * lines")
+        if native.library():
+            return native.encode(data, ls, lines, last, self.param)
+        return self._heads(data, ls, lines, last)[lines]
+
+    def encode_python(self, band, ls, lines, last):
+        """encode() without the C library: the reference"""
         return self._heads(bytes(band), ls, lines, last)[lines]
 
     def encode_fitted(self, band, ls, lines, last, max_stream):
         """encode, and split the band into halves (and those again) while its stream is longer than max_stream:
         [(first row, rows, stream, last)]"""
         data = bytes(band)
+        if native.library():
+            return self._split(data, ls, 0, lines, last, max_stream)
         return self._fit(data, ls, 0, lines, last, max_stream, self._heads(data, ls, lines, last, max_stream))
+
+    def _split(self, data, ls, y, h, last, max_stream):
+        """encode_fitted with the C encoder, which is fast enough to encode the halves again"""
+        s = native.encode(data[y * ls:(y + h) * ls], ls, h, last, self.param)
+        if len(s) <= max_stream or h == 1:
+            return [(y, h, s, last)]
+        half = h // 2
+        return (self._split(data, ls, y, half, False, max_stream)
+                + self._split(data, ls, y + half, h - half, last, max_stream))
 
     def _fit(self, data, ls, y, h, last, max_stream, heads):
         """rows y .. y + h of the band; heads: their streams from _heads, as far as known. The first half of a band
@@ -204,9 +226,26 @@ VALUE = np.array([v for _, _, v in _tokens], dtype=np.int64)
 ENDED = "stream ended before the end marker"
 
 
+CHECK_ERRORS = {1: ENDED, 2: "copy outside the band", 3: "stash entry not written in this band", 4: "band overrun"}
+
+
 def check_band(stream, ls, lines, param):
-    """decode_band without building the raster: the same FormatError for a malformed stream, else the band size.
-    Every check depends only on lengths (output, stash fill, distances), so all tokens are checked at once."""
+    """decode_band without building the raster: the same FormatError for a malformed stream, else the band size"""
+    if not native.library():
+        return check_band_python(stream, ls, lines, param)
+    code, decoded = native.check(bytes(stream), ls, lines, bytes(param))
+    if code == 0:
+        return ls * lines
+    if code == 5:
+        raise FormatError(f"band decoded to {decoded} bytes, expected {ls * lines}")
+    if code == 6:
+        raise IndexError("bytearray index out of range")
+    raise FormatError(CHECK_ERRORS[code])
+
+
+def check_band_python(stream, ls, lines, param):
+    """check_band without the C library: the reference. Every check depends only on lengths (output, stash fill,
+    distances), so all tokens are checked at once."""
     d = distances(param, ls)
     total = ls * lines
     raw = bytes(stream).translate(XOR_TABLE)

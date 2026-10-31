@@ -16,7 +16,7 @@ from unittest import mock
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from lbp6030 import bandcodec, decode, device, ipp, jobwriter, media, pipeline, printjob, render, server  # noqa: E402
+from lbp6030 import bandcodec, decode, device, ipp, jobwriter, media, native, pipeline, printjob, render, server  # noqa: E402
 
 
 def read(path):
@@ -43,6 +43,29 @@ class Codec(unittest.TestCase):
             for param in (jobwriter.PARAM_4BPP, jobwriter.PARAM_2BPP):
                 s = bandcodec.BandEncoder(param).encode(band.tobytes(), ls, lines, trial % 2 == 0)
                 self.assertEqual(bandcodec.decode_band(s, ls, lines, param), band.tobytes())
+
+    @unittest.skipUnless(native.library(), "no C compiler")
+    def test_c_matches_python(self):
+        """the C encoder and check give exactly what the Python reference gives"""
+        rng = np.random.default_rng(5)
+        for trial in range(300):
+            ls, lines = int(rng.choice([1, 3, 40, 620])), int(rng.integers(1, 20))
+            rows = rng.integers(0, int(rng.choice([2, 16, 256])), (lines, ls), dtype=np.uint8)
+            rows[1::3] = rows[0::3][:len(rows[1::3])]
+            param = rng.integers(0, 256, 8, dtype=np.uint8).tobytes() if trial % 2 else jobwriter.PARAM_4BPP
+            enc = bandcodec.BandEncoder(param)
+            s = enc.encode(rows.tobytes(), ls, lines, trial % 3 == 0)
+            self.assertEqual(s, enc.encode_python(rows.tobytes(), ls, lines, trial % 3 == 0))
+            bad = bytearray(s)
+            bad[int(rng.integers(0, len(bad)))] ^= 1 << int(rng.integers(0, 8))
+            for stream in (s, bytes(bad), s[:len(s) // 2]):
+                outcome = []
+                for f in (bandcodec.check_band, bandcodec.check_band_python):
+                    try:
+                        outcome.append(f(stream, ls, lines, param))
+                    except (bandcodec.FormatError, IndexError) as e:
+                        outcome.append(repr(e))
+                self.assertEqual(outcome[0], outcome[1])
 
     def test_check_band_agrees_with_decoder(self):
         """the fast check used before sending refuses exactly what the decoder refuses, with the same message"""
