@@ -100,8 +100,9 @@ plutil -lint -s "$PLIST.new"          # checked before the running job is stoppe
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 mv "$PLIST.new" "$PLIST"
 # bootout returns before the old job is gone; bootstrapping too early fails with "5: Input/output error"
-for i in {1..20}; do launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break; sleep 0.5; done
-for i in {1..5}; do launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null && break; sleep 1; done
-launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || { echo "could not start $LABEL; try: launchctl bootstrap $DOMAIN $PLIST"; exit 1; }
+for i in {1..60}; do launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break; sleep 0.5; done
+started=
+for i in {1..5}; do launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null && { started=1; break; }; sleep 1; done
+[ -n "$started" ] || { echo "could not start $LABEL; try: launchctl bootstrap $DOMAIN $PLIST"; exit 1; }
 echo "Installed $LABEL: '$NAME' -> $PRINTER. Log: $LOG"
 echo "Remove with: $0 --uninstall"

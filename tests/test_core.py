@@ -404,9 +404,10 @@ class Server(unittest.TestCase):
         up = dict(reachable=True, state="idle", errors=[], reasons=[], pages=10, toner_level=None, toner_max=None,
                   toner_name=None)
 
-        def slow_send(data, host, report):
+        def slow_send(data, host, report, cancelled, sent):
             for _ in data:
                 time.sleep(0.5)
+                sent()
         with tempfile.TemporaryDirectory() as td, mock.patch.object(device, "status", return_value=up), \
                 mock.patch.object(device, "send", slow_send), \
                 mock.patch.object(device, "wait_printed", return_value=True):
@@ -540,12 +541,19 @@ class Server(unittest.TestCase):
         """a printer that is switched off when the job starts is waited for"""
         start, sent = time.time(), []
 
+        def fake_send(data, host, report, cancelled, sent=None, _sizes=sent):
+            n = 0
+            for d in data:
+                n += len(d)
+                sent()
+            _sizes.append(n)
+
         def status(host):
             up = time.time() - start > 1
             return dict(reachable=up, state="idle", errors=[], reasons=[] if up else ["offline-report"],
                         pages=10 if up else None, toner_level=None, toner_max=None, toner_name=None)
         with tempfile.TemporaryDirectory() as td, mock.patch.object(device, "status", status), \
-                mock.patch.object(device, "send", lambda data, host, report: sent.append(len(b"".join(data)))), \
+                mock.patch.object(device, "send", fake_send), \
                 mock.patch.object(device, "wait_printed", return_value=True):
             printer, job, parts = self.printer_and_job(td)
             state, _ = printer._deliver(job, parts)
@@ -596,6 +604,104 @@ class Server(unittest.TestCase):
             with self.assertRaises(ValueError):           # with the page count already sent: from the pieces
                 with worker.Worker(params) as w:
                     list(w.pieces())
+
+    def fake_worker(self, td, script_tail, pages=3):
+        """a worker process that sends the page count and the first pages of a real job, then script_tail"""
+        path = os.path.join(td, "doc.urf")
+        with open(path, "wb") as f:
+            f.write(self.urf(pages))
+        it = printjob.stream_job(path, td, "image/urf")[1]
+        for i in range(pages):
+            with open(os.path.join(td, f"p{i}"), "wb") as f:
+                f.write(next(it)[0])
+        script = ("import os, struct, sys, time; w = sys.stdout.buffer.write; d = sys.argv[1]; "
+                  f"w(b'C' + struct.pack('>I', 1) + b'{pages}'); "
+                  f"[w(b'P' + struct.pack('>I', os.path.getsize(f'{{d}}/p{{i}}') + 4) + struct.pack('>I', 1) "
+                  f"+ open(f'{{d}}/p{{i}}', 'rb').read()) for i in range({pages})]; sys.stdout.flush(); " + script_tail)
+        return worker.Worker({}, cmd=[sys.executable, "-c", script, td])
+
+    def test_worker_cancel_hang_garbage(self):
+        """forwarding stops at a cancel; a hung worker or unknown output ends the open job, without waiting forever"""
+        with tempfile.TemporaryDirectory() as td:
+            stop = []
+            with self.fake_worker(td, "time.sleep(30)") as w:
+                got = []
+                for data, n in w.pieces(lambda: bool(stop)):
+                    got.append(data)
+                    stop.append(True)
+            self.assertEqual(device.validate(b"".join(got))[1]["pages"], 1)
+        for tail, error in (("time.sleep(30)", TimeoutError), ("w(b'Z\\0\\0\\0\\0'); sys.stdout.flush(); "
+                                                                  "time.sleep(30)", RuntimeError)):
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(worker, "PAGE_TIMEOUT", 1):
+                start, got = time.time(), []
+                with self.fake_worker(td, tail) as w, self.assertRaises(error):
+                    for data, n in w.pieces():
+                        got.append(data)
+                self.assertLess(time.time() - start, 15)
+                problems, info = device.validate(b"".join(got))
+                self.assertEqual((problems, info["pages"]), ([], 3))
+
+    def test_collated_cancel(self):
+        """a stop in the second collated copy ends that copy after the pages so far"""
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "doc.urf")
+            with open(path, "wb") as f:
+                f.write(self.urf(3))
+            stop, got = [], []
+            for data, n, end in printjob.stream_job(path, td, "image/urf", copies=2, stop=lambda: bool(stop))[1]:
+                got.append((data, n, end))
+                if len(got) == 5:                  # the first page of the second copy
+                    stop.append(True)
+            self.assertEqual([(n, end) for _, n, end in got], [(1, False)] * 3 + [(0, True), (1, False), (0, True)])
+            second = b"".join(d for d, _, _ in got[4:])
+            self.assertEqual(device.validate(second)[1]["pages"], 1)
+
+    def test_job_thread_survives(self):
+        """nothing one job does (a failing notification here) stops the jobs after it; the log survives deletion"""
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(server, "notify", side_effect=ValueError("x")):
+            printer = server.Printer("127.0.0.1", "test", 0, dry_run=td, notify=True)
+            self.addCleanup(shutil.rmtree, printer.spool, True)
+            jobs = []
+            for doc in (b"UNIRAST\x00" + struct.pack(">I", 1) + b"broken", self.urf()):
+                job = server.Job(len(jobs) + 1, ipp.Request(self.message(0, 0x0002, [])))
+                job.format, job.document = "image/urf", os.path.join(printer.spool, f"d{len(jobs)}")
+                with open(job.document, "wb") as f:
+                    f.write(doc)
+                printer.jobs[job.id] = job
+                printer._queue(job)
+                jobs.append(job)
+            deadline = time.time() + 30
+            while jobs[1].state != server.COMPLETED and time.time() < deadline:
+                time.sleep(0.1)
+            self.assertEqual([j.state for j in jobs], [server.ABORTED, server.COMPLETED])
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "logs", "app.log")
+            saved = dict(server._log)
+            server.log_to(path, capture=False)
+            try:
+                server.log("one")
+                shutil.rmtree(os.path.join(td, "logs"))
+                server.log("two")
+            finally:
+                server._log["out"].close()
+                server._log.update(saved)
+            self.assertIn("two", read(path).decode())
+        with mock.patch.object(server.subprocess, "Popen", side_effect=OSError) as popen:
+            server.notify("-x", "a\0b")                         # never raises
+        self.assertNotIn("\0", "".join(popen.call_args.args[0]))
+
+    def test_limits_and_sizes(self):
+        """raster without a page count is counted with the page ranges; the C codec refuses wrong sizes"""
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "doc.urf")
+            doc = self.urf(6)
+            with open(path, "wb") as f:
+                f.write(doc[:8] + struct.pack(">I", 0) + doc[12:])
+            self.assertEqual(printjob.stream_job(path, td, "image/urf", max_sheets=2, page_ranges=[(5, 6)])[0], 2)
+            self.assertRaises(ValueError, printjob.stream_job, path, td, "image/urf", max_sheets=2,
+                              page_ranges=[(4, 6)])
+        self.assertRaises(ValueError, bandcodec.BandEncoder(jobwriter.PARAM_4BPP).encode_fitted, b"abc", 1, 8, True, 9)
+        self.assertEqual(device.send([b"job"], "192.0.2.1", cancelled=lambda: True), b"")   # nothing sent
 
     def test_log_rotation(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(server, "LOG_MAX", 200):

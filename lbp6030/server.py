@@ -120,6 +120,7 @@ def log_to(path, capture=True):
 
 
 def _open_log():
+    os.makedirs(os.path.dirname(os.path.abspath(_log["path"])), exist_ok=True)
     f = open(_log["path"], "a", encoding="utf-8")
     if _log["capture"]:
         os.dup2(f.fileno(), 1)
@@ -131,13 +132,35 @@ def _open_log():
     _log["out"] = f
 
 
+def _check_log():
+    """rotate the log file at LOG_MAX; reopen it if it was deleted or replaced"""
+    st = os.fstat(_log["out"].fileno())
+    try:
+        cur = os.stat(_log["path"])
+        same = (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino)
+    except FileNotFoundError:
+        same = False
+    if same and st.st_size < LOG_MAX:
+        return
+    if same:
+        root, ext = os.path.splitext(_log["path"])
+        os.replace(_log["path"], f"{root}.1{ext}")
+    _open_log()
+
+
 def log(msg):
+    """never raises: a full disk or a deleted log must not stop printing"""
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
     with _log_lock:
-        if _log["path"] and os.fstat(_log["out"].fileno()).st_size >= LOG_MAX:
-            root, ext = os.path.splitext(_log["path"])
-            os.replace(_log["path"], f"{root}.1{ext}")
-            _open_log()
-        print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, file=_log["out"], flush=True)
+        try:
+            if _log["path"]:
+                _check_log()
+        except (OSError, ValueError):
+            pass
+        try:
+            print(line, file=_log["out"], flush=True)
+        except (OSError, ValueError):
+            pass
 
 
 # what to do about a printer problem; shown while a job prints (toner low: once, whenever it appears)
@@ -151,15 +174,19 @@ NOTICES = {"media-empty-error": "Out of paper. Load paper and press the Paper ke
 
 def notify(title, message):
     """a desktop notification (macOS: osascript, Linux: notify-send) where available; the text is passed as
-    arguments, never as script"""
+    arguments, never as script. Never raises."""
+    title, message = title.replace("\0", ""), message.replace("\0", "")     # job names come from clients
     if shutil.which("osascript"):
-        cmd = ["osascript", "-e", "on run argv", "-e",
-               "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, message]
+        cmd = ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+               "-e", "end run", "--", title, message]
     elif shutil.which("notify-send"):
-        cmd = ["notify-send", title, message]
+        cmd = ["notify-send", "--", title, message]
     else:
         return
-    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError):
+        pass
 
 
 def media_size(name):
@@ -204,6 +231,7 @@ class Job:
         self.impressions, self.printed, self.counter_start = 0, None, None   # sent; printed per the page counter
         self.document, self.queued, self.cancel = None, False, threading.Event()
         self.worker = None                        # the worker process while the job is converted and sent
+        self.sending = False
 
     def value(self, name, default=None):
         tag_values = self.attrs.get(name)
@@ -392,8 +420,9 @@ class Printer:
         elif job.state == PROCESSING:
             job.cancel.set()
             job.reasons = ["processing-to-stop-point"]
-            if job.worker:
-                job.worker.stop()
+            w = job.worker
+            if w:
+                w.stop()
         else:
             return False
         return True
@@ -618,34 +647,49 @@ class Printer:
     def _worker(self):
         while True:
             job = self.queue.get()
-            with self.lock:
-                start = job.state == PENDING
-                if start:
-                    job.state, job.reasons, job.processing = PROCESSING, ["job-printing"], time.time()
-                    self.current, self.state_time = job, time.time()
-            if not start:
-                self._remove_document(job)
-                continue
-            awake = None if self.dry_run else keep_awake()
             try:
-                state, message = self._print(job)
-            except Exception as e:  # noqa: BLE001
-                state, message = ABORTED, f"Error: {e}"
-            finally:
-                if awake:
-                    awake.terminate()
-                    awake.wait()
-            if state == COMPLETED and job.cancel.is_set():     # canceled once nothing was left to stop
-                state, message = CANCELED, "Canceled; the sheets already sent were printed."
-            reason = {COMPLETED: "job-completed-successfully", CANCELED: "job-canceled-by-user"}.get(
-                state, "aborted-by-system")
-            with self.lock:
-                job.state, job.reasons, job.message, job.completed = state, [reason], message, time.time()
-                self.current, self.state_time = None, time.time()
-            log(f"job {job.id} '{job.name}': {JOB_STATES[job.state]} {job.message}")
-            if self.notify and state == ABORTED:
-                notify(self.name, f"Could not print \u201c{job.name[:80]}\u201d. {message[:200]}")
+                self._run(job)
+            except Exception as e:  # noqa: BLE001  (the job thread must outlive anything one job does)
+                log(f"job {job.id}: {e!r}")
+                with self.lock:
+                    if job.state not in (CANCELED, ABORTED, COMPLETED):
+                        job.state, job.reasons, job.message = ABORTED, ["aborted-by-system"], f"Error: {e}"
+                        job.completed = time.time()
+                    self.current = None
+                try:
+                    self._remove_document(job)
+                except OSError:
+                    pass
+
+    def _run(self, job):
+        with self.lock:
+            start = job.state == PENDING
+            if start:
+                job.state, job.reasons, job.processing = PROCESSING, ["job-printing"], time.time()
+                self.current, self.state_time = job, time.time()
+        if not start:
             self._remove_document(job)
+            return
+        awake = None if self.dry_run else keep_awake()
+        try:
+            state, message = self._print(job)
+        except Exception as e:  # noqa: BLE001
+            state, message = ABORTED, f"Error: {e}"
+        finally:
+            if awake:
+                awake.terminate()
+                awake.wait()
+        if state == COMPLETED and job.cancel.is_set():     # canceled once nothing was left to stop
+            state, message = CANCELED, "Canceled; the sheets already sent were printed."
+        reason = {COMPLETED: "job-completed-successfully", CANCELED: "job-canceled-by-user"}.get(
+            state, "aborted-by-system")
+        with self.lock:
+            job.state, job.reasons, job.message, job.completed = state, [reason], message, time.time()
+            self.current, self.state_time = None, time.time()
+        log(f"job {job.id} '{job.name}': {JOB_STATES[job.state]} {job.message}")
+        if self.notify and state == ABORTED:
+            notify(self.name, f"Could not print \u201c{job.name[:80]}\u201d. {message[:200]}")
+        self._remove_document(job)
 
     @staticmethod
     def _remove_document(job):
@@ -670,13 +714,14 @@ class Printer:
         params = dict(path=job.document, content_type=job.format, media=paper, media_type=mtype, copies=copies,
                       collate=collate, toner_save=toner_save, job_name=job.name, user=job.user, fit=fit,
                       max_sheets=MAX_SHEETS, page_ranges=ranges)
-        with worker.Worker(params) as w:
+        os.makedirs(self.spool, exist_ok=True)
+        with worker.Worker(params, tmpdir=tempfile.mkdtemp(prefix=f"job-{job.id}-", dir=self.spool)) as w:
             job.worker = w
             if job.cancel.is_set():           # canceled while the worker started
                 w.stop()
             job.sheets = w.count * copies
             try:
-                return self._deliver(job, w.pieces())
+                return self._deliver(job, w.pieces(job.cancel.is_set))
             finally:
                 job.worker = None
 
@@ -710,16 +755,13 @@ class Printer:
     def _send(self, job, pieces):
         """forwards the job to the printer (or the dry-run file) piece by piece, as the worker produces them:
         the first page prints while the next is encoded"""
-        def counted():
-            for data, sheets in pieces:
-                job.impressions += sheets
-                yield data
         if self.dry_run:
             os.makedirs(self.dry_run, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
             with open(os.path.join(self.dry_run, f"{stamp}-job{job.id}.job"), "wb") as f:
-                for data in counted():
+                for data, sheets in pieces:
                     f.write(data)
+                    job.impressions += sheets
             shutil.copy(job.document, os.path.join(self.dry_run, f"{stamp}-job{job.id}.input"))
             return COMPLETED, f"Dry run: {job.impressions} sheet(s) written, nothing printed."
         st = self._wait_for_printer(job)
@@ -728,8 +770,39 @@ class Printer:
         if not st["reachable"]:
             return ABORTED, f"Printer {self.host} did not answer for {PRINTER_WAIT // 60} minutes."
         job.counter_start = st["pages"]
-        device.send(counted(), self.host, report=self._set_status)
+        waiting = []                          # sheets of the pieces handed to device.send, not yet sent
+
+        def data():
+            for d, sheets in pieces:
+                waiting.append(sheets)
+                yield d
+
+        def sent():
+            job.impressions += waiting.pop(0)
+        job.sending = True
+        try:
+            device.send(data(), self.host, report=self._set_status, cancelled=job.cancel.is_set, sent=sent)
+        finally:
+            job.sending = False
+        if job.cancel.is_set():
+            return CANCELED, f"Canceled after {job.impressions} sheet(s) were sent."
         return COMPLETED, ""
+
+    def shutdown(self, grace=15):
+        """the printer app is stopping: a job being sent ends after its current page, with a trailer, so the printer
+        is not left with an unfinished job (launchd waits 20 s before it kills the app)"""
+        job = self.current
+        if job is None:
+            return
+        job.cancel.set()
+        w = job.worker
+        if w:
+            w.stop()
+        end = time.time() + grace
+        while job.sending and time.time() < end:
+            time.sleep(0.1)
+        if w:
+            w.close()                         # its own process group: it would outlive the printer app
 
     def _wait_for_printer(self, job):
         """printer status once it answers: a printer that is switched off or asleep is waited for up to
@@ -1041,6 +1114,7 @@ def serve(host, name="LBP6030w", port=8631, dry_run=None, bonjour=True, log_file
         log("stopped (SIGTERM)")
         code = 143
     finally:
+        printer.shutdown()
         if bonjour_proc:
             bonjour_proc.terminate()
         httpd.server_close()

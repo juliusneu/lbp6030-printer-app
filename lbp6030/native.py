@@ -40,14 +40,24 @@ def library():
     if _lib is None:
         _lib = False
         if os.environ.get("LBP6030_NATIVE") != "0":
-            try:
-                _lib = _build()
-            except (OSError, subprocess.CalledProcessError, AttributeError):
-                pass
+            for attempt in range(2):
+                try:
+                    _lib = _build()
+                    break
+                except (OSError, subprocess.CalledProcessError, AttributeError):
+                    if attempt == 0 and os.path.exists(LIB):         # a broken library: build it again
+                        os.utime(LIB, (0, 0))
     return _lib or None
 
 
+def _sizes(data, ls, lines, param):
+    """the C functions trust their buffer sizes"""
+    if len(data) != ls * lines or ls < 1 or lines < 1 or len(param) != 8:
+        raise ValueError("band size does not match ls * lines")
+
+
 def encode(data, ls, lines, last, param):
+    _sizes(data, ls, lines, param)
     out = ctypes.create_string_buffer(2 * len(data) + 64)          # at most 12 bits per byte, plus the end
     n = _lib.lbp_encode(data, ls, lines, 1 if last else 0, param, out, len(out))
     if n < 0:
@@ -57,5 +67,7 @@ def encode(data, ls, lines, last, param):
 
 def check(stream, ls, lines, param):
     """(code, bytes decoded): see lbp_check in native/bandcodec.c"""
+    if len(param) != 8 or ls < 1 or lines < 1:
+        raise ValueError("bad band parameters")
     decoded = ctypes.c_long(0)
     return _lib.lbp_check(stream, len(stream), ls, lines, param, ctypes.byref(decoded)), decoded.value

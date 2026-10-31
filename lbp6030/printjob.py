@@ -58,7 +58,12 @@ def stream_job(path, tmpdir, content_type="application/pdf", media="iso_a4_210x2
         if not done[0] and not stop():
             raise ValueError("the document has no pages")
         for _ in range(copies - 1 if collated else 0):
-            if stop():
-                break
-            yield from kept
+            size = sheets = 0
+            for data, n, end in kept:
+                if not end and stop():        # end this copy after the pages so far
+                    if size:
+                        yield jobwriter.trailer(sheets, size), 0, True
+                    return
+                yield data, n, end
+                size, sheets = size + len(data), sheets + n
     return count, pieces()

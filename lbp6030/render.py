@@ -354,11 +354,12 @@ def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto",
             data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)    # read as needed, not loaded into memory
         reader = iter_pwg if head[:4] == b"RaS2" else iter_urf
         count = struct.unpack(">I", data[8:12])[0] or None if head == b"UNIRAST\x00" else None
-        if count is None:
-            count = 0
+        if count is None:                 # counted up to just over max_pages selected pages
+            count = chosen = 0
             for _ in reader(data):
                 count += 1
-                if max_pages is not None and count > max_pages:
+                chosen += selected(count, page_ranges)
+                if max_pages is not None and chosen > max_pages:
                     break
         raw = reader(data)
     else:

@@ -98,40 +98,47 @@ def validate(buf, max_sheets=None):
                           sizes=[(p["w"], p["h"], p["bpp"]) for p in pages])
 
 
-def send(data, host, port=9100, stall=30, timeout=1800, report=lambda st: None):
+def send(data, host, port=9100, stall=30, timeout=1800, report=lambda st: None, cancelled=lambda: False,
+         sent=lambda: None):
     """one-way delivery of bytes, or of an iterable of byte pieces sent as they come (the connection is opened once
     the first piece exists); returns whatever the printer sent back (normally nothing).
     The printer takes data only as fast as it prints, so a long job takes minutes to send. When no data is taken for
-    `stall` seconds (warming up, out of paper), sending goes on while the printer still answers SNMP, up to `timeout`
-    seconds in all. The same goes for a connection the printer refuses or leaves waiting while it finishes the
-    previous job."""
+    `stall` seconds (warming up, out of paper), sending goes on while the printer still answers SNMP, for up to
+    `timeout` seconds per stall. The same goes for a connection the printer refuses or leaves waiting while it
+    finishes the previous job. Once cancelled() is true before the connection is open, nothing is sent; sent() is
+    called after each piece."""
     pieces = iter([data] if isinstance(data, (bytes, bytearray, memoryview)) else data)
     first = next(pieces, None)
     if first is None:
         return b""
-    end = time.time() + timeout
 
-    def keep_waiting():
+    def keep_waiting(since):
         st = status(host)
         report(st)
-        return st["reachable"] and time.time() < end
+        return st["reachable"] and time.time() - since < timeout
+    since = time.time()
     while True:
+        if cancelled():
+            return b""
         try:
             s = socket.create_connection((host, port), timeout=stall)
             break
         except (ConnectionRefusedError, socket.timeout):
-            if not keep_waiting():
+            if not keep_waiting(since):
                 raise
             time.sleep(2)
     try:
         for piece in itertools.chain([first], pieces):
-            view = memoryview(piece)
+            view, stalled = memoryview(piece), None
             while view:
                 try:
                     view = view[s.send(view[:1 << 16]):]
+                    stalled = None
                 except socket.timeout:
-                    if not keep_waiting():
+                    stalled = stalled or time.time() - stall
+                    if not keep_waiting(stalled):
                         raise
+            sent()
         s.shutdown(socket.SHUT_WR)
         s.settimeout(3)
         rx = b""

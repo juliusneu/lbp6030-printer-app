@@ -107,6 +107,8 @@ class BandEncoder:
         """encode, and split the band into halves (and those again) while its stream is longer than max_stream:
         [(first row, rows, stream, last)]"""
         data = bytes(band)
+        if len(data) != ls * lines:
+            raise ValueError("band size does not match ls * lines")
         if native.library():
             return self._split(data, ls, 0, lines, last, max_stream)
         return self._fit(data, ls, 0, lines, last, max_stream, self._heads(data, ls, lines, last, max_stream))
