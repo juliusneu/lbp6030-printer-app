@@ -312,21 +312,29 @@ def to_600(gray, xdpi, ydpi):
     return np.asarray(Image.fromarray(gray).resize(size, Image.LANCZOS), dtype=np.uint8)
 
 
-def snap_antialiasing(gray, dark=48, light=232):
+def snap_antialiasing(gray, dark=48, light=232, chunk=512):
     """Anti-aliased text edges from client-rendered raster would be treated as gray fill and screened.
     Snap near-black / near-white to pure values and the thin gray fringe touching black to black or white; real
-    gray areas stay untouched."""
+    gray areas stay untouched. Done `chunk` rows at a time, so the masks stay small."""
     from .screens import dilate, erode
     g = gray.copy()
-    g[g <= dark] = 0
-    g[g >= light] = 255
-    inter = (g > 0) & (g < 255)
-    if not inter.any():
-        return g
-    large = dilate(erode(inter, 2, 2), 2, 2) & inter        # gray areas wider than ~5 px stay gray
-    fringe = inter & ~large & dilate(g == 0, 1, 1)
-    g[fringe & (g < 128)] = 0
-    g[fringe & (g >= 128)] = 255
+    h = g.shape[0]
+    for y in range(0, h, chunk):
+        s = g[y:y + chunk]
+        s[s <= dark] = 0
+        s[s >= light] = 255
+    fringe = {}
+    for y in range(0, h, chunk):
+        a, b = max(0, y - 4), min(h, y + chunk + 4)            # the masks below look up to 4 rows away
+        s = g[a:b]
+        inter = (s > 0) & (s < 255)
+        if inter[y - a:y - a + chunk].any():
+            large = dilate(erode(inter, 2, 2), 2, 2) & inter    # gray areas wider than ~5 px stay gray
+            fringe[y] = (inter & ~large & dilate(s == 0, 1, 1))[y - a:y - a + chunk]
+    for y, f in fringe.items():                                 # after all fringes are found
+        s = g[y:y + chunk]
+        s[f & (s < 128)] = 0
+        s[f & (s >= 128)] = 255
     return g
 
 
