@@ -226,12 +226,16 @@ def _unpack(data, pos, width, height, bpp_bytes, urf):
 
 
 def _to_gray(rows, width, bpp_bytes, white_is_zero=False):
+    """the page's rows (bytes) -> gray page; rows may be reused"""
     if bpp_bytes == 1:
         g = rows.reshape(rows.shape[0], width)
-    else:  # RGB: luminance
-        rgb = rows.reshape(rows.shape[0], width, bpp_bytes)[:, :, :3].astype(np.float32)
-        g = np.rint(rgb[:, :, 0] * 0.299 + rgb[:, :, 1] * 0.587 + rgb[:, :, 2] * 0.114).astype(np.uint8)
-    return (255 - g) if white_is_zero else g
+    else:  # RGB: luminance, 256 rows at a time (float32 takes 12 bytes a pixel)
+        px = rows.reshape(rows.shape[0], width, bpp_bytes)
+        g = np.empty((rows.shape[0], width), dtype=np.uint8)
+        for y in range(0, len(g), 256):
+            rgb = px[y:y + 256, :, :3].astype(np.float32)
+            g[y:y + 256] = np.rint(rgb[:, :, 0] * 0.299 + rgb[:, :, 1] * 0.587 + rgb[:, :, 2] * 0.114)
+    return np.subtract(255, g, out=g) if white_is_zero else g
 
 
 def iter_pwg(data):
