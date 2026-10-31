@@ -1,5 +1,5 @@
-"""The band encoder and check (native/bandcodec.c) and the raster line decoder (native/raster.c) in C, built with the
-system C compiler on first use. Without a compiler, or with LBP6030_NATIVE=0, bandcodec and render use their Python
+"""The band encoder and check (native/bandcodec.c), the raster line decoder and snap_antialiasing (native/raster.c) in
+C, built with the system C compiler on first use. Without a compiler, or with LBP6030_NATIVE=0, bandcodec and render use their Python
 versions; both give the same results."""
 import ctypes
 import os
@@ -37,6 +37,9 @@ def _build():
     lib.lbp_unpack.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int,
                                ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_long)]
     lib.lbp_unpack.restype = ctypes.c_long
+    lib.lbp_snap.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int,
+                             ctypes.c_int, ctypes.c_void_p]
+    lib.lbp_snap.restype = ctypes.c_int
     return lib
 
 
@@ -87,3 +90,11 @@ def unpack(data, pos, line_bytes, bpp, urf, out, rows):
     pos = _lib.lbp_unpack(src.ctypes.data, len(src), pos, line_bytes, bpp, 1 if urf else 0,
                           None if out is None else out.ctypes.data, rows, ctypes.byref(left))
     return pos, left.value
+
+
+def snap(window, y, n, dark, light):
+    """rows y..y+n of a window of rows (a C-contiguous uint8 array) snapped: see lbp_snap in native/raster.c"""
+    out = np.empty((n, window.shape[1]), dtype=np.uint8)
+    if _lib.lbp_snap(window.ctypes.data, window.shape[0], window.shape[1], y, n, dark, light, out.ctypes.data):
+        raise MemoryError("lbp_snap")
+    return out

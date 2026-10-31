@@ -195,6 +195,19 @@ class Raster(unittest.TestCase):
         self.assertTrue(np.array_equal(render.read_urf(data)[0][0], g))
 
     @unittest.skipUnless(native.library(), "no C compiler")
+    def test_c_snap_matches_python(self):
+        """snap_antialiasing in C gives exactly what the numpy reference gives, at the window edges too"""
+        rng = np.random.default_rng(8)
+        for trial in range(300):
+            rows_, w = int(rng.integers(1, 40)), int(rng.integers(1, 50))
+            win = rng.choice([0, 0, 10, 48, 49, 100, 127, 128, 200, 231, 232, 255, 255, 255], (rows_, w)).astype(np.uint8)
+            if trial % 3 == 0:
+                win[rng.random((rows_, w)) < 0.7] = 128                    # gray areas
+            y = int(rng.integers(0, rows_))
+            n = int(rng.integers(1, rows_ - y + 1))
+            self.assertTrue(np.array_equal(native.snap(win, y, n, 48, 232), render._snap_python(win, y, n, 48, 232)))
+
+    @unittest.skipUnless(native.library(), "no C compiler")
     def test_c_decoder_matches_python(self):
         """the C line decoder gives exactly what the Python reference gives: rows, position, repeats left over, and
         the same refusal of cut-off data, also when only skipping"""

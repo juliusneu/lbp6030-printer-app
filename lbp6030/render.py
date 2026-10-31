@@ -374,21 +374,30 @@ def snap_antialiasing(gray, dark=48, light=232, chunk=rows.BLOCK):
 
 
 def _snapped(src, dark, light, chunk):
-    from .screens import dilate, erode
     h = src.shape[0]
     for y in range(0, h, chunk):
-        a, b = max(0, y - 4), min(h, y + chunk + 4)            # the masks below look up to 4 rows away
-        s = np.array(src(a, b))
-        s[s <= dark] = 0
-        s[s >= light] = 255
-        inter = (s > 0) & (s < 255)
-        own = s[y - a:y - a + chunk]
-        if inter[y - a:y - a + chunk].any():
-            large = dilate(erode(inter, 2, 2), 2, 2) & inter    # gray areas wider than ~5 px stay gray
-            f = (inter & ~large & dilate(s == 0, 1, 1))[y - a:y - a + chunk]
-            own[f & (own < 128)] = 0
-            own[f & (own >= 128)] = 255
-        yield own
+        a, b = max(0, y - 4), min(h, y + chunk + 4)            # the masks look up to 4 rows away
+        if native.library() and src.shape[1]:
+            yield native.snap(np.ascontiguousarray(src(a, b)), y - a, min(chunk, h - y), dark, light)
+        else:
+            yield _snap_python(src(a, b), y - a, min(chunk, h - y), dark, light)
+
+
+def _snap_python(window, y, n, dark, light):
+    """rows y..y+n of a window of rows, snapped (in C: native/raster.c); the masks are taken on the window, so it
+    has to reach 4 rows beyond them (or the page edge)"""
+    from .screens import dilate, erode
+    s = np.array(window)
+    s[s <= dark] = 0
+    s[s >= light] = 255
+    inter = (s > 0) & (s < 255)
+    own = s[y:y + n]
+    if inter[y:y + n].any():
+        large = dilate(erode(inter, 2, 2), 2, 2) & inter        # gray areas wider than ~5 px stay gray
+        f = (inter & ~large & dilate(s == 0, 1, 1))[y:y + n]
+        own[f & (own < 128)] = 0
+        own[f & (own >= 128)] = 255
+    return own
 
 
 def fit_to_paper(gray, paper_w, paper_h, rotate="auto", fit=True):
