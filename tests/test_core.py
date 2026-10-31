@@ -526,6 +526,43 @@ class Server(unittest.TestCase):
         self.assertEqual(state, server.CANCELED)
         self.assertLess(time.time() - start, 3)
 
+    def test_log_rotation(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(server, "LOG_MAX", 200):
+            path = os.path.join(td, "app.log")
+            saved = dict(server._log)
+            server.log_to(path, capture=False)
+            try:
+                for i in range(30):
+                    server.log(f"line {i:02d} " + "x" * 20)
+            finally:
+                server._log["out"].close()
+                server._log.update(saved)
+            current, older = read(path).decode(), read(os.path.join(td, "app.1.log")).decode()
+            self.assertLessEqual(len(current), 200 + 50)
+            self.assertIn("line 29", current)
+            self.assertNotIn("line 00", current + older)     # only one older file is kept
+            self.assertEqual(sorted(os.listdir(td)), ["app.1.log", "app.log"])
+
+    def test_notifications(self):
+        """printer problems are notified once while a job prints; toner low once whenever it appears"""
+        printer = server.Printer("192.0.2.1", "test", 0, notify=True)
+        self.addCleanup(shutil.rmtree, printer.spool, True)
+
+        def status(*reasons):
+            return dict(reachable=True, state="idle", errors=[], reasons=list(reasons), pages=1, toner_level=None,
+                        toner_max=None, toner_name=None)
+        with mock.patch.object(server, "notify") as notify:
+            printer._set_status(status("media-jam-error"))                   # idle: nobody to tell
+            printer.current = types.SimpleNamespace(counter_start=None)
+            for reasons in (["media-jam-error"], ["media-jam-error"], [], ["media-empty-error"],
+                            ["media-empty-error", "toner-low-warning"]):
+                printer._set_status(status(*reasons))
+            printer.current = None
+            printer._set_status(status("toner-low-warning"))
+        self.assertEqual([c.args[1] for c in notify.call_args_list],
+                         [server.NOTICES["media-jam-error"], server.NOTICES["media-empty-error"],
+                          server.NOTICES["toner-low-warning"]])
+
     def test_progress(self):
         """job-impressions-completed and printer-state-message follow the page counter while printing"""
         printer = server.Printer("192.0.2.1", "test", 0)

@@ -45,11 +45,6 @@ def read_pgm(path):
     return np.frombuffer(memoryview(data)[i:i + w * h], dtype=np.uint8).reshape(h, w)     # no copy of the pixels
 
 
-def pgm_size(path):
-    with open(path, "rb") as f:
-        return _pgm_header(f.read(256))[:2]
-
-
 def orient(bits, mode="auto"):
     """Rotate a landscape page onto the portrait sheet, 90 degrees counter-clockwise.
     auto: only if wider than tall; ccw / cw: always; none: never."""
@@ -89,22 +84,6 @@ def quartz_binary():
         except (OSError, subprocess.CalledProcessError):
             return None
     return exe
-
-
-def render_pdf_files(pdf, tmpdir, renderer="auto", dpi=600.0):
-    """PDF -> one 8-bit gray PGM file per page at `dpi`, without anti-aliasing (renderer: auto, quartz or poppler)"""
-    prefix = os.path.join(tmpdir, "pg")
-    if renderer == "auto":
-        renderer = "quartz" if quartz_binary() else "gray"
-    if renderer == "quartz":
-        subprocess.run([quartz_binary(), pdf, prefix, f"{dpi:.4f}"], check=True)
-    else:
-        subprocess.run(["pdftoppm", "-r", f"{dpi:.4f}", "-gray", "-aa", "no", "-aaVector", "no", pdf, prefix], check=True)
-    return [os.path.join(tmpdir, f) for f in sorted(os.listdir(tmpdir)) if f.startswith("pg") and f.endswith(".pgm")]
-
-
-def render_pdf_gray(pdf, tmpdir, renderer="auto", dpi=600.0):
-    return [read_pgm(f) for f in render_pdf_files(pdf, tmpdir, renderer, dpi)]
 
 
 def selected(number, page_ranges):
@@ -167,12 +146,6 @@ def iter_pdf(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True, p
         scale = 1.0
     dpi = 600.0 if scale == 1.0 else 600.0 * scale * 0.999
     return len(numbers), (orient(render_pdf_page(pdf, tmpdir, renderer, n, dpi), rotate) for n in numbers), scale
-
-
-def render_pdf_fit(pdf, tmpdir, renderer, paper_w, paper_h, rotate="auto", fit=True):
-    """Returns (pages, scale); see iter_pdf"""
-    _, pages, scale = iter_pdf(pdf, tmpdir, renderer, paper_w, paper_h, rotate, fit)
-    return list(pages), scale
 
 
 # Raster and image input. PWG Raster (PWG 5102.4): "RaS2" + 1796-byte page headers. Apple Raster: "UNIRAST".

@@ -51,7 +51,10 @@ Raster, PWG Raster and JPEG, with page ranges. Long documents go to the printer 
 so the first page prints within seconds while the rest is prepared. A job waits up to an hour for a printer that is
 switched off or asleep, and can be canceled meanwhile. Only clients on the local network are served. The background
 job runs inside a small launcher, "LBP6030 Printer App", which `install.sh` builds into `build/`. It logs to
-`~/Library/Logs/lbp6030-printer-app.log` and shows up under System Settings > General > Login Items & Extensions.
+`~/Library/Logs/lbp6030-printer-app.log`, which it keeps under 1 MB (the part before is
+`lbp6030-printer-app.1.log`), and shows up under System Settings > General > Login Items & Extensions. The Mac shows
+a notification when the printer needs attention during a job (out of paper, paper jam, cover open, toner empty),
+when a job waits for the printer to be switched on, when the toner gets low and when a job fails.
 If it cannot start (for example when its Python environment is missing), it shows a notification and stays
 stopped until `install.sh` is run again. With `LBP6030_DRY_RUN_DIR=/some/dir` jobs are written there instead of
 printed.

@@ -4,6 +4,7 @@
 #
 # usage: printer-app/lbp6030-printer-app PRINTER_IP ["Printer name"]        (or set LBP6030_HOST)
 # env:   LBP6030_PORT (default 8631)  LBP6030_DRY_RUN_DIR (write jobs there instead of printing)
+#        LBP6030_LOG (log file, rotated by the printer app; set by install.sh)
 DIR="${0:A:h}"
 PRINTER="${1:-$LBP6030_HOST}"
 [ -n "$PRINTER" ] || { echo "usage: $0 PRINTER_IP [\"Printer name\"]  (or set LBP6030_HOST)"; exit 1; }
@@ -17,4 +18,5 @@ if ! python3 -c "import numpy, PIL" 2>/dev/null; then
 fi
 args=(serve "$PRINTER" --name "$NAME" --port "${LBP6030_PORT:-8631}")
 [ -n "$LBP6030_DRY_RUN_DIR" ] && args+=(--dry-run "${LBP6030_DRY_RUN_DIR:a}")   # :a = absolute (we cd below)
+[ -n "$LBP6030_LOG" ] && args+=(--log "$LBP6030_LOG")
 cd "${DIR:h}" && exec python3 -m lbp6030 "${args[@]}"

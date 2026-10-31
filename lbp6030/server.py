@@ -34,6 +34,7 @@ MAX_REQUEST = 1 << 30                     # request bodies and decompressed docu
 MAX_ATTRIBUTES = 1 << 20                  # the IPP attributes before the document
 MAX_CLIENTS = 32                          # connections served at a time
 PRINTER_WAIT = 3600                       # a job waits this long for a printer that is switched off or asleep
+LOG_MAX = 1 << 20                         # the log file is rotated at 1 MB; the previous one is kept as *.1.log
 SHARED = ipaddress.ip_network("100.64.0.0/10")   # shared address space (RFC 6598), not routed on the internet
 JOB_TIMEOUT = 60                          # multiple-operation-time-out: a created job must get its document by then
 COMPRESSIONS = ("none", "gzip", "deflate")
@@ -107,8 +108,58 @@ def inflate(src, dst, compression):
         dst.write(out)
 
 
+_log = {"path": None, "out": sys.stderr, "capture": False}
+_log_lock = threading.Lock()
+
+
+def log_to(path, capture=True):
+    """log to a file, rotated at LOG_MAX; capture: stdout and stderr (tracebacks too) go there as well"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    _log.update(path=path, capture=capture)
+    _open_log()
+
+
+def _open_log():
+    f = open(_log["path"], "a", encoding="utf-8")
+    if _log["capture"]:
+        os.dup2(f.fileno(), 1)
+        os.dup2(f.fileno(), 2)
+        f.close()
+        f = sys.stderr
+    elif _log["out"] is not sys.stderr:
+        _log["out"].close()
+    _log["out"] = f
+
+
 def log(msg):
-    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, file=sys.stderr, flush=True)
+    with _log_lock:
+        if _log["path"] and os.fstat(_log["out"].fileno()).st_size >= LOG_MAX:
+            root, ext = os.path.splitext(_log["path"])
+            os.replace(_log["path"], f"{root}.1{ext}")
+            _open_log()
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, file=_log["out"], flush=True)
+
+
+# what to do about a printer problem; shown while a job prints (toner low: once, whenever it appears)
+NOTICES = {"media-empty-error": "Out of paper. Load paper and press the Paper key.",
+           "media-jam-error": "Paper jam. Open the printer and remove the paper.",
+           "door-open-error": "The cover is open. Close it to continue.",
+           "toner-empty-error": "The toner is empty. Replace the cartridge.",
+           "toner-low-warning": "The toner is low.",
+           "other-error": "The printer needs attention."}
+
+
+def notify(title, message):
+    """a desktop notification (macOS: osascript, Linux: notify-send) where available; the text is passed as
+    arguments, never as script"""
+    if shutil.which("osascript"):
+        cmd = ["osascript", "-e", "on run argv", "-e",
+               "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, message]
+    elif shutil.which("notify-send"):
+        cmd = ["notify-send", title, message]
+    else:
+        return
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def media_size(name):
@@ -159,8 +210,9 @@ class Job:
 
 
 class Printer:
-    def __init__(self, host, name="LBP6030w", port=8631, dry_run=None, spool=None):
-        self.host, self.name, self.port, self.dry_run = host, name, port, dry_run
+    def __init__(self, host, name="LBP6030w", port=8631, dry_run=None, spool=None, notify=False):
+        self.host, self.name, self.port, self.dry_run, self.notify = host, name, port, dry_run, notify
+        self.noticed = set()                      # printer problems already notified, until they clear
         self.spool = spool or tempfile.mkdtemp(prefix="lbp6030-")
         self.local = local = bonjour_host()
         # stable across restarts and network changes: clients keep the UUID in their queue's address
@@ -588,6 +640,8 @@ class Printer:
                 job.state, job.reasons, job.message, job.completed = state, [reason], message, time.time()
                 self.current, self.state_time = None, time.time()
             log(f"job {job.id} '{job.name}': {JOB_STATES[job.state]} {job.message}")
+            if self.notify and state == ABORTED:
+                notify(self.name, f"Could not print \u201c{job.name[:80]}\u201d. {message[:200]}")
             self._remove_document(job)
 
     @staticmethod
@@ -693,6 +747,8 @@ class Printer:
         end, delay = time.time() + PRINTER_WAIT, 2
         st = self._refresh()
         while not st["reachable"] and time.time() < end:
+            if self.notify and not job.message:
+                notify(self.name, "A job is waiting. Switch on the printer.")
             job.message = "Waiting for the printer (switched off?)."
             if job.cancel.wait(delay):
                 break
@@ -706,6 +762,12 @@ class Printer:
             log(f"printer: {', '.join(st['reasons']) or 'ok'}")
             self.state_time = time.time()
         self.status = st
+        if self.notify:
+            self.noticed &= set(st["reasons"])
+            for r in st["reasons"]:
+                if r in NOTICES and r not in self.noticed and (self.current is not None or r == "toner-low-warning"):
+                    self.noticed.add(r)
+                    notify(self.name, NOTICES[r])
         job = self.current
         if job is not None and job.counter_start is not None and st.get("pages") is not None:
             job.printed = max(0, min(job.impressions, st["pages"] - job.counter_start))
@@ -971,8 +1033,10 @@ def make_server(port):
         return Server4(("0.0.0.0", port), Handler)
 
 
-def serve(host, name="LBP6030w", port=8631, dry_run=None, bonjour=True):
-    printer = Printer(host, name, port, dry_run)
+def serve(host, name="LBP6030w", port=8631, dry_run=None, bonjour=True, log_file=None):
+    if log_file:
+        log_to(log_file)
+    printer = Printer(host, name, port, dry_run, notify=not dry_run)
     httpd = make_server(port)
     httpd.printer = printer
     bonjour_proc = advertise(printer) if bonjour else None

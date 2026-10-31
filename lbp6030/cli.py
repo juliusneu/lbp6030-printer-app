@@ -48,13 +48,14 @@ def main(argv=None):
     sv.add_argument("--port", type=int, default=8631)
     sv.add_argument("--dry-run", metavar="DIR", help="write jobs to DIR instead of printing")
     sv.add_argument("--no-bonjour", action="store_true")
+    sv.add_argument("--log", metavar="FILE", help="log to FILE (with tracebacks), kept under 1 MB")
     a = ap.parse_args(argv)
 
     if a.cmd == "serve":
         if not a.printer:
             ap.error("give the printer address or set LBP6030_HOST")
         from .server import serve
-        return serve(a.printer, a.name, a.port, a.dry_run, bonjour=not a.no_bonjour)
+        return serve(a.printer, a.name, a.port, a.dry_run, bonjour=not a.no_bonjour, log_file=a.log)
     if a.cmd == "validate":
         try:
             problems, info = device.validate(open(a.job, "rb").read())
