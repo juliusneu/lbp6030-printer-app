@@ -238,6 +238,20 @@ class Raster(unittest.TestCase):
 
 
 class Rows(unittest.TestCase):
+    def test_window(self):
+        """a Window gives the rows asked for, whatever the blocks, also when it skips rows"""
+        rng = np.random.default_rng(1)
+        for trial in range(300):
+            h = int(rng.integers(1, 400))
+            g = rng.integers(0, 256, (h, 3), dtype=np.uint8)
+            cuts = sorted(set(rng.integers(1, max(2, h), int(rng.integers(0, 6))).tolist()) - {0, h})
+            win = rows.Window(rows.Page(g.shape, [g[a:b] for a, b in zip([0] + cuts, cuts + [h])]))
+            a = 0
+            for _ in range(8):
+                a = min(h, a + int(rng.integers(0, 120)))
+                b = a + int(rng.integers(0, 200))
+                self.assertTrue(np.array_equal(win(a, b), g[a:b]))
+
     def test_pages_match_arrays(self):
         """a page given a few rows at a time (rows.Page, blocks of any size) gives what the whole array gives"""
         rng = np.random.default_rng(2)

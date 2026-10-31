@@ -89,6 +89,7 @@ def _close(out, acc, nacc, last):
 class BandEncoder:
     def __init__(self, param):
         self.param = bytes(param)
+        self._out = None                               # the C encoder's output buffer, kept for the next band
 
     def encode(self, band, ls, lines, last):
         """band: ls * lines raster bytes -> compressed data (without the band record around it)"""
@@ -96,8 +97,12 @@ class BandEncoder:
         if len(data) != ls * lines:
             raise ValueError("band size does not match ls * lines")
         if native.library():
-            return native.encode(data, ls, lines, last, self.param)
+            return self._native(data, ls, lines, last)
         return self._heads(data, ls, lines, last)[lines]
+
+    def _native(self, data, ls, lines, last):
+        s, self._out = native.encode(data, ls, lines, last, self.param, self._out)
+        return s
 
     def encode_python(self, band, ls, lines, last):
         """encode() without the C library: the reference"""
@@ -105,17 +110,18 @@ class BandEncoder:
 
     def encode_fitted(self, band, ls, lines, last, max_stream):
         """encode, and split the band into halves (and those again) while its stream is longer than max_stream:
-        [(first row, rows, stream, last)]"""
-        data = bytes(band)
-        if len(data) != ls * lines:
+        [(first row, rows, stream, last)]. band: bytes, or a C-contiguous uint8 array."""
+        if (band.size if isinstance(band, np.ndarray) else len(band)) != ls * lines:
             raise ValueError("band size does not match ls * lines")
         if native.library():
+            data = np.frombuffer(band, dtype=np.uint8) if isinstance(band, bytes) else band.reshape(-1)
             return self._split(data, ls, 0, lines, last, max_stream)
+        data = bytes(band)
         return self._fit(data, ls, 0, lines, last, max_stream, self._heads(data, ls, lines, last, max_stream))
 
     def _split(self, data, ls, y, h, last, max_stream):
         """encode_fitted with the C encoder, which is fast enough to encode the halves again"""
-        s = native.encode(data[y * ls:(y + h) * ls], ls, h, last, self.param)
+        s = self._native(data[y * ls:(y + h) * ls], ls, h, last)
         if len(s) <= max_stream or h == 1:
             return [(y, h, s, last)]
         half = h // 2

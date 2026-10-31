@@ -87,29 +87,41 @@ def fit_gray(gray, w, h, centre=False):
     y0 = x0 = 0
     if centre and gh <= h and gw <= w:
         y0, x0 = (h - gh) // 2, (w - gw) // 2
-    src = rows.Window(gray)
-    view = y0 == x0 == 0 and gh >= h and gw >= w and getattr(gray, "dtype", np.uint8) == np.uint8
 
-    def blocks():
-        outside = False                               # content outside the sheet, which is cropped
+    def warn():
+        print(f"WARNING: page {gw}x{gh} px is larger than the sheet {w}x{h} px "
+              f"and has content outside it; it will be cropped", file=sys.stderr)
+
+    def cropped():                                    # only cropped: views of the page's blocks
+        y, outside, src = 0, False, rows.page(gray).blocks
+        for b in src:
+            outside = outside or (gw > w and (b[:, w:] < 255).any())
+            if y + len(b) >= h:                       # the last rows of the sheet: the rows below them first
+                outside = outside or (b[h - y:] < 255).any() or any((x < 255).any() for x in src)
+                if outside:
+                    warn()
+                yield b[:h - y, :w]
+                return
+            yield b[:, :w]
+            y += len(b)
+
+    def padded():
+        outside, src = False, rows.Window(gray)
         for r0 in range(0, h, rows.BLOCK):
             r1 = min(h, r0 + rows.BLOCK)
             a, b = max(0, r0 - y0), min(gh, r1 - y0)  # its source rows
-            s = src(a, b) if a < b else None
-            outside = outside or (s is not None and gw > w and (s[:, w:] < 255).any())
+            out = np.full((r1 - r0, w), 255, dtype=np.uint8)
+            if a < b:
+                s = src(a, b)
+                out[a + y0 - r0:b + y0 - r0, x0:x0 + min(gw, w)] = s[:, :w]
+                outside = outside or (gw > w and (s[:, w:] < 255).any())
             if r1 == h and gh > h:
                 outside = outside or any((src(t, t + rows.BLOCK) < 255).any() for t in range(h, gh, rows.BLOCK))
             if r1 == h and outside:
-                print(f"WARNING: page {gw}x{gh} px is larger than the sheet {w}x{h} px "
-                      f"and has content outside it; it will be cropped", file=sys.stderr)
-            if view:
-                yield s[:, :w]
-                continue
-            out = np.full((r1 - r0, w), 255, dtype=np.uint8)
-            if s is not None:
-                out[a + y0 - r0:b + y0 - r0, x0:x0 + min(gw, w)] = s[:, :w]
+                warn()
             yield out
-    return rows.like(gray, rows.Page((h, w), blocks()))
+    crop = y0 == x0 == 0 and gh >= h and gw >= w and getattr(gray, "dtype", np.uint8) == np.uint8
+    return rows.like(gray, rows.Page((h, w), cropped() if crop else padded()))
 
 
 def quartz_binary():

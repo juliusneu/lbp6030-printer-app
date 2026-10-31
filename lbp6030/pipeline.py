@@ -45,8 +45,8 @@ def _encode(raster, ls, param, max_stream):
     for block in raster.blocks:
         dy = 0
         for h in jobwriter.band_heights(len(block), ls, chunk=len(block)):
-            for y1, h1, s, last in enc.encode_fitted(block[dy:dy + h].tobytes(), ls, h, y + h == raster.shape[0],
-                                                     max_stream):
+            for y1, h1, s, last in enc.encode_fitted(np.ascontiguousarray(block[dy:dy + h]), ls, h,
+                                                     y + h == raster.shape[0], max_stream):
                 yield y + y1, h1, s, last
             y, dy = y + h, dy + h
 

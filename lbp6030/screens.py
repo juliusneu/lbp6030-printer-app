@@ -188,6 +188,7 @@ def _native(src, rows400, toner_save, thin_boost, chunk):
             solid, screened = _native_levels(toner_save, thin_boost, n)
             if c:
                 native.gray4(win, lo, h600, k0, k1, areas, thin, screened, solid, tidx, out)
+                del full, areas, thin                 # not kept while the generator waits
                 yield out
                 continue
             if offset is None:
@@ -200,6 +201,7 @@ def _native(src, rows400, toner_save, thin_boost, chunk):
                     np.copyto(out[i], np.take(screened, key + offset[np.arange(r0, r1) % 16]), where=areas[i])
                 if thin[i].any():
                     np.copyto(out[i], np.take(solid, key), where=thin[i])
+            del full, areas, thin, key
         yield out
 
 
@@ -242,4 +244,5 @@ def _dots(src, toner_save, thin_boost, chunk):
                 r1, i = min(y1, r0 + 128), slice(r0 - y0, min(y1, r0 + 128) - y0)
                 idx = own[i].astype(np.intp) * 64 + (np.arange(r0, r1) % 8 * 8)[:, None] + col
                 v[i][(areas[i] & areas_on[idx]) | (thin[i] & thin_on[idx])] = 3
+            del areas, thin, idx
         yield v

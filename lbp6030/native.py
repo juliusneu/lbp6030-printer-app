@@ -28,7 +28,7 @@ def _build():
             if os.path.exists(tmp):
                 os.remove(tmp)
     lib = ctypes.CDLL(LIB)
-    lib.lbp_encode.argtypes = [ctypes.c_char_p, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_char_p,
+    lib.lbp_encode.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_char_p,
                                ctypes.c_char_p, ctypes.c_long]
     lib.lbp_encode.restype = ctypes.c_long
     lib.lbp_check.argtypes = [ctypes.c_char_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_char_p,
@@ -70,19 +70,19 @@ def library():
     return _lib or None
 
 
-def _sizes(data, ls, lines, param):
-    """the C functions trust their buffer sizes"""
-    if len(data) != ls * lines or ls < 1 or lines < 1 or len(param) != 8:
+def encode(data, ls, lines, last, param, out=None):
+    """the stream of a band (data: bytes or a uint8 array, ls * lines); out: a ctypes buffer to use if it is large
+    enough. -> (stream, the buffer used)"""
+    src = np.frombuffer(data, dtype=np.uint8) if isinstance(data, bytes) else data
+    if src.size != ls * lines or ls < 1 or lines < 1 or len(param) != 8:      # the C function trusts its sizes
         raise ValueError("band size does not match ls * lines")
-
-
-def encode(data, ls, lines, last, param):
-    _sizes(data, ls, lines, param)
-    out = ctypes.create_string_buffer(2 * len(data) + 64)          # at most 12 bits per byte, plus the end
-    n = _lib.lbp_encode(data, ls, lines, 1 if last else 0, param, out, len(out))
+    cap = 2 * src.size + 64                                       # at most 12 bits per byte, plus the end
+    if out is None or len(out) < cap:
+        out = ctypes.create_string_buffer(cap)
+    n = _lib.lbp_encode(_ptr(src), ls, lines, 1 if last else 0, param, out, cap)
     if n < 0:
         raise RuntimeError("band encoder output buffer too small")
-    return out.raw[:n]
+    return ctypes.string_at(out, n), out
 
 
 def check(stream, ls, lines, param):
