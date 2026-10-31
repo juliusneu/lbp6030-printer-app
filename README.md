@@ -47,8 +47,9 @@ printer-app/install.sh --uninstall
 ```
 Then add the printer in System Settings > Printers & Scanners; iPhones see it in the Print dialog. The printer app
 accepts PDF (rendered with Quartz, like the command line, so Macs send the document rather than pixels), Apple
-Raster, PWG Raster and JPEG, with page ranges. Long documents go to the printer in parts (1, 2, 4, 8, then 16 pages),
-so the first page prints within seconds while the rest is prepared. A job waits up to an hour for a printer that is
+Raster, PWG Raster and JPEG, with page ranges. Each page goes to the printer as soon as it is ready, so the first page
+prints within seconds while the rest is prepared; a job is converted in a process of its own, which gives its memory
+back when the job is done. A job waits up to an hour for a printer that is
 switched off or asleep, and can be canceled meanwhile. Only clients on the local network are served. The background
 job runs inside a small launcher, "LBP6030 Printer App", which `install.sh` builds into `build/`. It logs to
 `~/Library/Logs/lbp6030-printer-app.log`, which it keeps under 1 MB (the part before is
@@ -73,11 +74,12 @@ macOS settings:
 ```
 IPP client (iPhone, Mac) -> server.py: IPP operations, Bonjour (dns-sd), one job at a time
   ipp.py        IPP message format
+  worker.py     converts one job in a process of its own, page by page
   render.py     page -> 8-bit gray at 600 dpi (Quartz for PDF, PWG/Apple Raster readers)
   screens.py    black stays solid, grays get a halftone screen and tone curve
   bandcodec.py  band compression (in C from native/bandcodec.c, built on first use; Python if no compiler)
-  jobwriter.py  print job
-  device.py     check the job, send it to TCP 9100, follow the printer over SNMP
+  jobwriter.py  print job, written page by page: page count and size come last
+  device.py     send it to TCP 9100 as it comes, follow the printer over SNMP; check whole jobs
 ```
 The data format is described in [docs/PROTOCOL.md](docs/PROTOCOL.md); the evidence for the compression rules is
 in [docs/compression-notes.md](docs/compression-notes.md).

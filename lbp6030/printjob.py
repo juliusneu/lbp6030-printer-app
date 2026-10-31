@@ -1,5 +1,4 @@
 """Document -> printer job, shared by the command line (cli.py) and the printer app (server.py)."""
-import itertools
 import tempfile
 
 from . import jobwriter, pipeline, render
@@ -39,31 +38,27 @@ def make_job(path, content_type="application/pdf", media="iso_a4_210x297mm", med
     return job, done[0]
 
 
-def iter_jobs(path, tmpdir, content_type="application/pdf", media="iso_a4_210x297mm", media_type="stationery",
-              copies=1, collate=True, toner_save=False, options=None, job_name="document", user="user",
-              host_name="lbp6030-printer-app", renderer="auto", fit=True, max_sheets=100, page_ranges=None,
-              most=16):
-    """returns (page count, generator of job bytes): the document as consecutive jobs of 1, 2, 4 ... `most`
-    pages, so the first pages print while the rest is encoded. Each is a complete job, since a job's header carries
-    its size and page count. Collated copies send all of them again."""
+def stream_job(path, tmpdir, content_type="application/pdf", media="iso_a4_210x297mm", media_type="stationery",
+               copies=1, collate=True, toner_save=False, options=None, job_name="document", user="user",
+               host_name="lbp6030-printer-app", renderer="auto", fit=True, max_sheets=100, page_ranges=None,
+               stop=lambda: False, time_bytes=None):
+    """returns (page count, generator of the job in pieces, see jobwriter.job_stream): the first page is sent while
+    the next is encoded. Collated copies send the whole job again (the same pieces), each copy a complete job."""
     count, pages, done = _pages(path, content_type, media, copies, tmpdir, renderer, fit, max_sheets, page_ranges)
     collated = copies > 1 and collate
 
-    def jobs():
-        kept, size = [], 1
-        while True:
-            before = done[0]
-            job = pipeline.build_gray(itertools.islice(pages, size), media=media, media_type=media_type,
-                                      copies=1 if collated else copies, collate=False, options=options,
-                                      toner_save=toner_save, job_name=job_name, user=user, host=host_name)
-            if done[0] == before:          # no pages left
-                break
+    def pieces():
+        kept = []
+        for piece in pipeline.stream_gray(pages, media=media, media_type=media_type, copies=1 if collated else copies,
+                                          options=options, toner_save=toner_save, stop=stop, job_name=job_name,
+                                          user=user, host=host_name, time_bytes=time_bytes):
             if collated:
-                kept.append(job)
-            yield job
-            size = min(2 * size, most)
-        if not done[0]:
+                kept.append(piece)
+            yield piece
+        if not done[0] and not stop():
             raise ValueError("the document has no pages")
         for _ in range(copies - 1 if collated else 0):
+            if stop():
+                break
             yield from kept
-    return count, jobs()
+    return count, pieces()

@@ -2,6 +2,7 @@
 
 The printer never answers on port 9100; state, error bits, page counter and toner level come from SNMP. With an
 empty tray it holds the job and prints it after paper is loaded and the Paper key is pressed."""
+import itertools
 import socket
 import struct
 import subprocess
@@ -97,12 +98,17 @@ def validate(buf, max_sheets=None):
                           sizes=[(p["w"], p["h"], p["bpp"]) for p in pages])
 
 
-def send(buf, host, port=9100, stall=30, timeout=1800, report=lambda st: None):
-    """one-way delivery; returns whatever the printer sent back (normally nothing).
+def send(data, host, port=9100, stall=30, timeout=1800, report=lambda st: None):
+    """one-way delivery of bytes, or of an iterable of byte pieces sent as they come (the connection is opened once
+    the first piece exists); returns whatever the printer sent back (normally nothing).
     The printer takes data only as fast as it prints, so a long job takes minutes to send. When no data is taken for
     `stall` seconds (warming up, out of paper), sending goes on while the printer still answers SNMP, up to `timeout`
     seconds in all. The same goes for a connection the printer refuses or leaves waiting while it finishes the
     previous job."""
+    pieces = iter([data] if isinstance(data, (bytes, bytearray, memoryview)) else data)
+    first = next(pieces, None)
+    if first is None:
+        return b""
     end = time.time() + timeout
 
     def keep_waiting():
@@ -118,13 +124,14 @@ def send(buf, host, port=9100, stall=30, timeout=1800, report=lambda st: None):
                 raise
             time.sleep(2)
     try:
-        view = memoryview(buf)
-        while view:
-            try:
-                view = view[s.send(view[:1 << 16]):]
-            except socket.timeout:
-                if not keep_waiting():
-                    raise
+        for piece in itertools.chain([first], pieces):
+            view = memoryview(piece)
+            while view:
+                try:
+                    view = view[s.send(view[:1 << 16]):]
+                except socket.timeout:
+                    if not keep_waiting():
+                        raise
         s.shutdown(socket.SHUT_WR)
         s.settimeout(3)
         rx = b""

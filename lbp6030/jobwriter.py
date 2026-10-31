@@ -219,16 +219,9 @@ def job_bpp(media="iso_a4_210x297mm", media_type="stationery", options=None):
     return 4
 
 
-def build_job(pages, media="iso_a4_210x297mm", job_name="document", user="user", host="lbp6030-printer-app",
-              client_id=None, computer="lbp6030-printer-app", time_bytes=None,
-              media_type="stationery", bpp=None, copies=1, collate=True, options=None):
-    """pages: per page a list of band_record(). Collated copies repeat the whole job; uncollated copies are a
-    header field and the printer repeats each page. options: OPTIONS keys with the values written to the job,
-    e.g. {"paper_size_check": "OFF"}."""
-    settings_size, pdl_size, w600, h600, _, plain_type = PAPER[media]
-    if bpp is None:
-        bpp = job_bpp(media, media_type, options)
-    type_code = plain_type if media_type == "stationery" else MEDIA_TYPES[media_type][0]
+def _job_head(media, job_name, user, host, client_id, computer, time_bytes, media_type, bpp, copies, collate, options):
+    settings_size = PAPER[media][0]
+    type_code = PAPER[media][5] if media_type == "stationery" else MEDIA_TYPES[media_type][0]
     uncollated = copies > 1 and not collate
     if client_id is None:
         import uuid
@@ -269,30 +262,76 @@ def build_job(pages, media="iso_a4_210x297mm", job_name="document", user="user",
         n, v = name.encode(), val.encode()
         flag = 0x83 if key == "paper_save" else 0xFF
         pk.append(packet(0x1D, bytes([0, 0, 0, 0, 0, 0x8F, 0, flag, len(n)]) + n + bytes([len(v)]) + v))
-    for i, bands in enumerate(pages):
-        head = (pdl_session_header(pdl_size, yres=400 if bpp == 4 else 600) if i == 0 else b"") \
-            + pdl_page_header(w600, h600)
-        pk += data_packets(head)
-        pk.append(packet(0x1A, b"\x01", 0x02))
-        pk += data_packets_flushed(pdl_page_body(bands, bpp=bpp))
-    pk += data_packets(b"\x12\x11")
-    pk.append(packet(0x1A, b"\x01", 0x00))
-    n = len(pages) * (copies if uncollated else 1)   # pages the printer will output
-    pk += [
+    return b"".join(pk)
+
+
+def _job_page(i, bands, media, bpp):
+    pdl_size, w600, h600 = PAPER[media][1:4]
+    head = (pdl_session_header(pdl_size, yres=400 if bpp == 4 else 600) if i == 0 else b"") \
+        + pdl_page_header(w600, h600)
+    return b"".join(data_packets(head) + [packet(0x1A, b"\x01", 0x02)] + data_packets_flushed(pdl_page_body(bands, bpp=bpp)))
+
+
+def trailer(pages_out, size_before):
+    """the end of a job: pages_out pages for the printer, after size_before bytes of the job. The page count and the
+    job size come last, so a job can be sent while its pages are still being encoded."""
+    pk = data_packets(b"\x12\x11") + [
+        packet(0x1A, b"\x01", 0x00),
         packet(0x19),
-        packet(0x15, b"\x01\x13" + struct.pack(">I", n)),
+        packet(0x15, b"\x01\x13" + struct.pack(">I", pages_out)),
         packet(0x16),
-        packet(0x12, b"\x01\x13" + struct.pack(">I", n)),
+        packet(0x12, b"\x01\x13" + struct.pack(">I", pages_out)),
     ]
-    tail_size = len(packet(0x12, bytes(6))) + len(packet(0x13, b"\x00"))
-    total = sum(len(x) for x in pk) + tail_size
-    pk.append(packet(0x12, b"\x07\xD6" + struct.pack(">I", total)))
-    pk.append(packet(0x13, b"\x00"))
-    job = b"".join(pk)
-    assert len(job) == total
+    total = size_before + sum(len(x) for x in pk) + len(packet(0x12, bytes(6))) + len(packet(0x13, b"\x00"))
+    pk += [packet(0x12, b"\x07\xD6" + struct.pack(">I", total)), packet(0x13, b"\x00")]
+    return b"".join(pk)
+
+
+def build_job(pages, media="iso_a4_210x297mm", job_name="document", user="user", host="lbp6030-printer-app",
+              client_id=None, computer="lbp6030-printer-app", time_bytes=None,
+              media_type="stationery", bpp=None, copies=1, collate=True, options=None):
+    """pages: per page a list of band_record(). Collated copies repeat the whole job; uncollated copies are a
+    header field and the printer repeats each page. options: OPTIONS keys with the values written to the job,
+    e.g. {"paper_size_check": "OFF"}."""
+    if bpp is None:
+        bpp = job_bpp(media, media_type, options)
+    head = _job_head(media, job_name, user, host, client_id, computer, time_bytes, media_type, bpp, copies, collate,
+                     options)
+    body = b"".join(_job_page(i, bands, media, bpp) for i, bands in enumerate(pages))
+    job = head + body + trailer(len(pages) * (copies if copies > 1 and not collate else 1), len(head) + len(body))
     if copies > 1 and collate:
         job = job * copies
     return job
+
+
+def job_stream(pages, media="iso_a4_210x297mm", job_name="document", user="user", host="lbp6030-printer-app",
+               client_id=None, computer="lbp6030-printer-app", time_bytes=None, media_type="stationery", bpp=None,
+               copies=1, options=None, stop=lambda: False):
+    """build_job in pieces, for sending while pages are encoded: yields (bytes, sheets, end) for the header with the
+    first page, each further page, and the trailer (end=True). Pages are taken one at a time. Once stop() is true,
+    or taking a page raises, the job ends after the pages so far, with a trailer that counts them; the exception is
+    raised after it. Nothing is yielded for a document without pages. Copies are uncollated (header field); collated
+    copies send the whole job again."""
+    if bpp is None:
+        bpp = job_bpp(media, media_type, options)
+    pending = _job_head(media, job_name, user, host, client_id, computer, time_bytes, media_type, bpp, copies, False,
+                        options)
+    pages, size, n, error = iter(pages), 0, 0, None
+    while not stop():
+        try:
+            bands = next(pages)
+        except StopIteration:
+            break
+        except Exception as e:  # noqa: BLE001
+            error = e
+            break
+        piece, pending = pending + _job_page(n, bands, media, bpp), b""
+        size, n = size + len(piece), n + 1
+        yield piece, copies, False
+    if n:
+        yield trailer(n * copies, size), 0, True
+    if error is not None:
+        raise error
 
 
 def band_heights(page_rows, line_bytes, chunk=256, max_bytes=131072):

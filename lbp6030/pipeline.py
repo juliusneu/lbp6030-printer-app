@@ -43,7 +43,7 @@ def encode_page(raster, ls, param=jobwriter.PARAM_4BPP, max_stream=MAX_BAND_STRE
     return recs
 
 
-def page_bands(page, bpp, toner_save=False):
+def page_bands(page, bpp, toner_save=False, check=False):
     """8-bit gray page at the paper size -> its band records in raster mode bpp (4 or 2)"""
     h600, w600 = page.shape
     if bpp == 4:
@@ -54,8 +54,11 @@ def page_bands(page, bpp, toner_save=False):
         ls = ((w600 * 2 + 31) // 32) * 4
         raster = pack2(screens.render_600_2bpp(page, toner_save=toner_save), ls)
         param, chunk = jobwriter.PARAM_2BPP, 384
-    return [jobwriter.band_record(w600, h, y, s, last, param=param)
-            for (y, h, s, last) in encode_page(raster, ls, param, chunk=chunk)]
+    bands = encode_page(raster, ls, param, chunk=chunk)
+    if check:                              # an encoder fault must not reach the printer
+        for y, h, s, last in bands:
+            bandcodec.check_band(s, ls, h, param)
+    return [jobwriter.band_record(w600, h, y, s, last, param=param) for (y, h, s, last) in bands]
 
 
 def build_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery", copies=1, collate=True, options=None,
@@ -70,3 +73,18 @@ def build_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery",
         del gray                           # not kept while the next page is read
     return jobwriter.build_job(pages, media=media, media_type=media_type, bpp=bpp, copies=copies, collate=collate,
                             options=options, **job_kw)
+
+
+def stream_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery", copies=1, options=None,
+                toner_save=False, centre=False, stop=lambda: False, **job_kw):
+    """build_gray (uncollated copies) in pieces, see jobwriter.job_stream: each page is encoded when the job gets to
+    it, and its bands are checked before it is sent"""
+    w600, h600 = jobwriter.PAPER[media][2:4]
+    bpp = jobwriter.job_bpp(media, media_type, options)
+
+    def pages():
+        for gray in pages_gray600:
+            yield page_bands(fit_gray(gray, w600, h600, centre=centre), bpp, toner_save, check=True)
+            del gray
+    return jobwriter.job_stream(pages(), media=media, media_type=media_type, bpp=bpp, copies=copies, options=options,
+                                stop=stop, **job_kw)

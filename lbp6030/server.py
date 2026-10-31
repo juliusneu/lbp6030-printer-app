@@ -1,6 +1,6 @@
 """AirPrint / IPP Everywhere printer: a small IPP server with the operations iOS and macOS use, advertised with
-Bonjour, printing through printjob and device. Jobs run one at a time in a worker thread."""
-import concurrent.futures
+Bonjour. Jobs run one at a time: a worker process (worker.py) converts each one, and its pages go to the printer
+(device.py) as they are ready."""
 import html
 import io
 import ipaddress
@@ -22,7 +22,7 @@ import zlib
 from email.utils import formatdate, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import device, ipp, jobwriter, media, printjob, render
+from . import device, ipp, jobwriter, media, render, worker
 
 FORMATS = ["application/octet-stream", "image/jpeg", "image/pwg-raster", "image/urf"]
 PDF_VERSIONS = ["adobe-1.3", "adobe-1.4", "adobe-1.5", "adobe-1.6", "adobe-1.7", "iso-32000-1_2008"]
@@ -203,6 +203,7 @@ class Job:
         self.sheets = None                        # expected, where the page count is known before printing
         self.impressions, self.printed, self.counter_start = 0, None, None   # sent; printed per the page counter
         self.document, self.queued, self.cancel = None, False, threading.Event()
+        self.worker = None                        # the worker process while the job is converted and sent
 
     def value(self, name, default=None):
         tag_values = self.attrs.get(name)
@@ -391,6 +392,8 @@ class Printer:
         elif job.state == PROCESSING:
             job.cancel.set()
             job.reasons = ["processing-to-stop-point"]
+            if job.worker:
+                job.worker.stop()
         else:
             return False
         return True
@@ -663,19 +666,25 @@ class Printer:
         toner_save = job.value("print-quality") == 3
         fit = job.value("print-scaling", "auto") != "none"
         log(f"job {job.id}: {job.format} on {paper} ({mtype}), copies {copies}{'' if collate else ' uncollated'}")
-        ranges = [tuple(r) for r in job.attrs.get("page-ranges", (0, []))[1]] or None
-        with tempfile.TemporaryDirectory() as td:
-            count, parts = printjob.iter_jobs(job.document, td, job.format, paper, mtype, copies, collate, toner_save,
-                                              job_name=job.name, user=job.user, fit=fit, max_sheets=MAX_SHEETS,
-                                              page_ranges=ranges)
-            job.sheets = count * copies
-            return self._deliver(job, parts, repeated=copies > 1 and collate)
+        ranges = [list(r) for r in job.attrs.get("page-ranges", (0, []))[1]] or None
+        params = dict(path=job.document, content_type=job.format, media=paper, media_type=mtype, copies=copies,
+                      collate=collate, toner_save=toner_save, job_name=job.name, user=job.user, fit=fit,
+                      max_sheets=MAX_SHEETS, page_ranges=ranges)
+        with worker.Worker(params) as w:
+            job.worker = w
+            if job.cancel.is_set():           # canceled while the worker started
+                w.stop()
+            job.sheets = w.count * copies
+            try:
+                return self._deliver(job, w.pieces())
+            finally:
+                job.worker = None
 
-    def _deliver(self, job, parts, repeated=False):
-        """sends the parts, then waits for the page counter. A job that ends early still waits for the sheets it
+    def _deliver(self, job, pieces):
+        """sends the job, then waits for the page counter. A job that ends early still waits for the sheets it
         sent, so that the next job counts its sheets from after them."""
         try:
-            state, message = self._send_parts(job, parts, repeated)
+            state, message = self._send(job, pieces)
         except Exception:
             self._count_printed(job, early=True)
             raise
@@ -698,47 +707,28 @@ class Printer:
         return device.wait_printed(self.host, job.counter_start, job.impressions, self._set_status,
                                    timeout=60 + 10 * job.impressions if early else 1800)
 
-    def _send_parts(self, job, parts, repeated=False):
-        """each part (a complete printer job) is sent while the next is encoded; repeated: the parts come again
-        (collated copies), so their check results are kept"""
-        stamp, sending, n, checked = time.strftime("%Y%m%d-%H%M%S"), None, 0, {}
-        with concurrent.futures.ThreadPoolExecutor(1) as pool:
-            try:
-                for data in parts:
-                    if data not in checked:
-                        checked[data] = device.validate(data, MAX_SHEETS)
-                    problems, info = checked[data] if repeated else checked.pop(data)
-                    if problems:
-                        return ABORTED, "Job failed validation: " + "; ".join(problems)
-                    if sending:
-                        sending.result()
-                    if job.cancel.is_set():
-                        return CANCELED, f"Canceled after {job.impressions} sheet(s) were sent."
-                    n += 1
-                    if self.dry_run:
-                        os.makedirs(self.dry_run, exist_ok=True)
-                        with open(os.path.join(self.dry_run, f"{stamp}-job{job.id}-{n:03d}.job"), "wb") as f:
-                            f.write(data)
-                    else:
-                        st = self._wait_for_printer(job)
-                        if job.cancel.is_set():
-                            return CANCELED, f"Canceled after {job.impressions} sheet(s) were sent."
-                        if not st["reachable"]:
-                            return ABORTED, f"Printer {self.host} did not answer for {PRINTER_WAIT // 60} minutes."
-                        if n == 1:
-                            job.counter_start = st["pages"]
-                        sending = pool.submit(device.send, data, self.host, report=self._set_status)
-                    job.impressions += info["sheets"]
-                    log(f"job {job.id}: part {n}, {info['sheets']} sheet(s)")
-                if sending:
-                    sending.result()
-            except Exception:
-                if sending is not None and sending.exception() is not None:
-                    log(f"job {job.id}: sending also failed: {sending.exception()}")
-                raise
+    def _send(self, job, pieces):
+        """forwards the job to the printer (or the dry-run file) piece by piece, as the worker produces them:
+        the first page prints while the next is encoded"""
+        def counted():
+            for data, sheets in pieces:
+                job.impressions += sheets
+                yield data
         if self.dry_run:
+            os.makedirs(self.dry_run, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            with open(os.path.join(self.dry_run, f"{stamp}-job{job.id}.job"), "wb") as f:
+                for data in counted():
+                    f.write(data)
             shutil.copy(job.document, os.path.join(self.dry_run, f"{stamp}-job{job.id}.input"))
-            return COMPLETED, f"Dry run: {job.impressions} sheet(s) in {n} part(s) written, nothing printed."
+            return COMPLETED, f"Dry run: {job.impressions} sheet(s) written, nothing printed."
+        st = self._wait_for_printer(job)
+        if job.cancel.is_set():
+            return CANCELED, f"Canceled after {job.impressions} sheet(s) were sent."
+        if not st["reachable"]:
+            return ABORTED, f"Printer {self.host} did not answer for {PRINTER_WAIT // 60} minutes."
+        job.counter_start = st["pages"]
+        device.send(counted(), self.host, report=self._set_status)
         return COMPLETED, ""
 
     def _wait_for_printer(self, job):
