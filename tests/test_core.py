@@ -233,13 +233,31 @@ class Rows(unittest.TestCase):
             g = rng.choice([0, 0, 30, 128, 200, 240, 255, 255, 255], (h, w)).astype(np.uint8)
             step = int(rng.integers(1, 300))
             for f in (lambda p: screens.render_native(p, max(1, h * 2 // 3)), screens.render_600_2bpp,
-                      lambda p: render.fit_gray(p, w + 2, max(1, h - 3)),
+                      render.snap_antialiasing, lambda p: render.fit_gray(p, w + 2, max(1, h - 3)),
                       lambda p: render.fit_gray(p, w + 9, h + 4, centre=True)):
                 page = f(rows.Page(g.shape, (g[y:y + step] for y in range(0, h, step))))
                 self.assertIsInstance(page, rows.Page)
                 self.assertTrue(np.array_equal(rows.whole(page), f(g)))
             for mode in ("cw", "ccw", "auto"):
                 self.assertTrue(np.array_equal(rows.whole(render.orient_rows(g.T, mode)), render.orient(g.T, mode)))
+
+    def test_raster_pages_as_rows(self):
+        """URF pages decoded a few rows at a time are the pages decoded whole; pages not taken are skipped"""
+        rng = np.random.default_rng(6)
+        data = bytearray(b"UNIRAST\x00" + struct.pack(">I", 3))
+        pages = [rng.choice([0, 128, 255], (int(rng.integers(300, 700)), 21)).astype(np.uint8) for _ in range(3)]
+        for g in pages:
+            hdr = bytearray(32)
+            hdr[0] = 8
+            struct.pack_into(">III", hdr, 12, g.shape[1], g.shape[0], 600)
+            data += bytes(hdr)
+            for y in range(0, len(g), 3):                       # each line three times: repeats across blocks
+                g[y + 1:y + 3] = g[y]
+                data += bytes([min(2, len(g) - y - 1)]) + Raster.pack_line(g[y].tobytes())
+        skipped = [lines.page() for lines, _, _ in render._urf_pages(bytes(data))]     # each skipped for the next
+        self.assertEqual([p.shape for p in skipped], [g.shape for g in pages])
+        for (lines, _, _), g in zip(render._urf_pages(bytes(data)), pages):
+            self.assertTrue(np.array_equal(rows.whole(lines.page()), g))
 
 
 class Media(unittest.TestCase):

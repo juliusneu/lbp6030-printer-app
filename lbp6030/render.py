@@ -191,19 +191,11 @@ def _check_size(width, height):
         raise ValueError(f"page of {width} x {height} pixels is too large")
 
 
-def _unpack_lines(data, pos, width, height, bpp_bytes, urf):
+def _unpack(data, pos, line_bytes, bpp, urf, out, rows):
     """PackBits-style line coding of PWG Raster and URF: a line-repeat byte (n -> n+1 lines), then
     0..127 = next pixel n+1 times, 129..255 = 257-n literal pixels, 128 = 129 literal pixels (PWG) or white to the
-    end of the line (URF). -> (rows, position after them)"""
-    _check_size(width, height)
-    out = np.empty((height, width * bpp_bytes), dtype=np.uint8)
-    pos, _ = _unpack(data, pos, width * bpp_bytes, bpp_bytes, urf, out, height)
-    return out, pos
-
-
-def _unpack(data, pos, line_bytes, bpp, urf, out, rows):
-    """`rows` lines from data[pos] into out (None: only skipped) -> (position after them, how many more times the last
-    line repeats); in C (native/raster.c) if available"""
+    end of the line (URF). `rows` lines from data[pos] into out (None: only skipped) -> (position after them, how many
+    more times the last line repeats); in C (native/raster.c) if available"""
     if native.library():
         pos, left = native.unpack(data, pos, line_bytes, bpp, urf, out, rows)
         if pos < 0:
@@ -243,30 +235,62 @@ def _unpack_python(data, pos, line_bytes, bpp, urf, out, rows):
     return pos, repeat - done
 
 
-def _to_gray(rows, width, bpp_bytes, white_is_zero=False):
-    """the page's rows (bytes) -> gray page; rows may be reused"""
+def _to_gray(lines, width, bpp_bytes, white_is_zero=False):
+    """decoded rows (bytes) -> gray rows; lines may be reused"""
     if bpp_bytes == 1:
-        g = rows.reshape(rows.shape[0], width)
+        g = lines.reshape(lines.shape[0], width)
     else:  # RGB: luminance, 256 rows at a time (float32 takes 12 bytes a pixel)
-        px = rows.reshape(rows.shape[0], width, bpp_bytes)
-        g = np.empty((rows.shape[0], width), dtype=np.uint8)
+        px = lines.reshape(lines.shape[0], width, bpp_bytes)
+        g = np.empty((lines.shape[0], width), dtype=np.uint8)
         for y in range(0, len(g), 256):
             rgb = px[y:y + 256, :, :3].astype(np.float32)
             g[y:y + 256] = np.rint(rgb[:, :, 0] * 0.299 + rgb[:, :, 1] * 0.587 + rgb[:, :, 2] * 0.114)
     return np.subtract(255, g, out=g) if white_is_zero else g
 
 
-def iter_pwg(data):
-    """PWG Raster bytes -> (gray page, xdpi, ydpi) per page"""
+class _Lines:
+    """the line-coded rows of a PWG / URF page, decoded and made gray a block at a time (rows.Page: page()); what is
+    not taken is skipped when the reader goes on to the next page"""
+
+    def __init__(self, data, pos, width, height, bpp, urf, white_is_zero=False):
+        _check_size(width, height)
+        self.data, self.pos, self.width, self.height, self.bpp, self.urf, self.white_is_zero = \
+            data, pos, width, height, bpp, urf, white_is_zero
+        self.done, self.left, self.last = 0, 0, None          # rows made; repeats of the last line still to come
+
+    def block(self, n):
+        out = np.empty((n, self.width * self.bpp), dtype=np.uint8)
+        k = min(self.left, n)
+        if k:
+            out[:k] = self.last
+        self.left -= k
+        if k < n:
+            self.pos, self.left = _unpack(self.data, self.pos, self.width * self.bpp, self.bpp, self.urf, out[k:],
+                                          n - k)
+        self.last, self.done = out[-1].copy(), self.done + n
+        return _to_gray(out, self.width, self.bpp, self.white_is_zero)
+
+    def page(self):
+        def blocks():                                         # (no reference from self to it: no cycle to collect)
+            while self.done < self.height:
+                yield self.block(min(rows.BLOCK, self.height - self.done))
+        return rows.Page((self.height, self.width), blocks())
+
+    def skip(self):
+        """the position after the page; lines not taken are skipped (checked, not decoded)"""
+        rest = self.height - self.done
+        if rest > self.left:
+            self.pos, _ = _unpack(self.data, self.pos, self.width * self.bpp, self.bpp, self.urf, None,
+                                  rest - self.left)
+        self.done = self.height
+        return self.pos
+
+
+def _pwg_pages(data):
+    """(_Lines, xdpi, ydpi) per page of a PWG Raster stream; a page is skipped through when the next is asked for"""
     if data[:4] != b"RaS2":
         raise ValueError("not a PWG Raster stream")
     pos = 4
-
-    def page(width, height, bpp_bytes, white_is_zero):       # a function, so that the generator keeps no page
-        nonlocal pos
-        rows, pos = _unpack_lines(data, pos, width, height, bpp_bytes, urf=False)
-        return _to_gray(rows, width, bpp_bytes, white_is_zero)
-
     while pos + 1796 <= len(data):
         h = data[pos:pos + 1796]
         pos += 1796
@@ -274,25 +298,20 @@ def iter_pwg(data):
         width, height = struct.unpack(">II", h[372:380])
         bits_pixel = struct.unpack(">I", h[388:392])[0]
         cspace = struct.unpack(">I", h[400:404])[0]
-        bpp_bytes = bits_pixel // 8
         if bits_pixel not in (8, 24, 32):
             raise ValueError(f"unsupported PWG raster depth {bits_pixel}")
         # colour space 3 (K) has 0 = white; the gray and RGB spaces have 0 = black
-        yield page(width, height, bpp_bytes, cspace == 3), xdpi, ydpi
+        lines = _Lines(data, pos, width, height, bits_pixel // 8, False, cspace == 3)
+        yield lines, xdpi, ydpi
+        pos = lines.skip()
 
 
-def iter_urf(data):
-    """Apple Raster (URF) bytes -> (gray page, xdpi, ydpi) per page; stops at the end of the data"""
+def _urf_pages(data):
+    """(_Lines, xdpi, ydpi) per page of an Apple Raster (URF) stream, as _pwg_pages; stops at the end of the data"""
     if data[:8] != b"UNIRAST\x00":
         raise ValueError("not an Apple Raster (URF) stream")
     count = struct.unpack(">I", data[8:12])[0]
     pos, k = 12, 0
-
-    def page(width, height, bpp_bytes):                       # a function, so that the generator keeps no page
-        nonlocal pos
-        rows, pos = _unpack_lines(data, pos, width, height, bpp_bytes, urf=True)
-        return _to_gray(rows, width, bpp_bytes)
-
     while pos + 32 <= len(data) and (count == 0 or k < count):
         bpp = data[pos]
         width, height, dpi = struct.unpack(">III", data[pos + 12:pos + 24])
@@ -300,7 +319,19 @@ def iter_urf(data):
         if bpp not in (8, 24, 32):
             raise ValueError(f"unsupported URF depth {bpp}")
         k += 1
-        yield page(width, height, bpp // 8), dpi, dpi
+        lines = _Lines(data, pos, width, height, bpp // 8, True)
+        yield lines, dpi, dpi
+        pos = lines.skip()
+
+
+def iter_pwg(data):
+    """PWG Raster bytes -> (gray page, xdpi, ydpi) per page"""
+    return ((rows.whole(lines.page()), xdpi, ydpi) for lines, xdpi, ydpi in _pwg_pages(data))
+
+
+def iter_urf(data):
+    """Apple Raster (URF) bytes -> (gray page, xdpi, ydpi) per page; stops at the end of the data"""
+    return ((rows.whole(lines.page()), xdpi, ydpi) for lines, xdpi, ydpi in _urf_pages(data))
 
 
 def read_pwg(data):
@@ -331,49 +362,44 @@ def to_600(gray, xdpi, ydpi):
     from PIL import Image
     h, w = gray.shape
     size = (max(1, round(w * 600 / xdpi)), max(1, round(h * 600 / ydpi)))
-    return np.asarray(Image.fromarray(gray).resize(size, Image.LANCZOS), dtype=np.uint8)
+    return np.asarray(Image.fromarray(rows.whole(gray)).resize(size, Image.LANCZOS), dtype=np.uint8)
 
 
-def snap_antialiasing(gray, dark=48, light=232, chunk=512):
+def snap_antialiasing(gray, dark=48, light=232, chunk=rows.BLOCK):
     """Anti-aliased text edges from client-rendered raster would be treated as gray fill and screened.
     Snap near-black / near-white to pure values and the thin gray fringe touching black to black or white; real
-    gray areas stay untouched. Done `chunk` rows at a time, so the masks stay small."""
-    from .screens import dilate, erode
-    g = gray.copy()
-    h = g.shape[0]
-    for y in range(0, h, chunk):
-        s = g[y:y + chunk]
-        s[s <= dark] = 0
-        s[s >= light] = 255
-    fringe = {}                                                 # first row of a chunk -> its fringe, not snapped yet
+    gray areas stay untouched. Done `chunk` rows at a time, so the masks stay small; an array gives an array, a
+    rows.Page a rows.Page."""
+    return rows.like(gray, rows.Page(gray.shape, _snapped(rows.Window(gray), dark, light, chunk)))
 
-    def snap(y):
-        s, f = g[y:y + chunk], fringe.pop(y)
-        s[f & (s < 128)] = 0
-        s[f & (s >= 128)] = 255
+
+def _snapped(src, dark, light, chunk):
+    from .screens import dilate, erode
+    h = src.shape[0]
     for y in range(0, h, chunk):
         a, b = max(0, y - 4), min(h, y + chunk + 4)            # the masks below look up to 4 rows away
-        s = g[a:b]
+        s = np.array(src(a, b))
+        s[s <= dark] = 0
+        s[s >= light] = 255
         inter = (s > 0) & (s < 255)
+        own = s[y - a:y - a + chunk]
         if inter[y - a:y - a + chunk].any():
             large = dilate(erode(inter, 2, 2), 2, 2) & inter    # gray areas wider than ~5 px stay gray
-            fringe[y] = (inter & ~large & dilate(s == 0, 1, 1))[y - a:y - a + chunk]
-        for f in [f for f in fringe if f <= y - 4]:             # rows the next windows do not look at
-            snap(f)
-    for f in list(fringe):
-        snap(f)
-    return g
+            f = (inter & ~large & dilate(s == 0, 1, 1))[y - a:y - a + chunk]
+            own[f & (own < 128)] = 0
+            own[f & (own >= 128)] = 255
+        yield own
 
 
 def fit_to_paper(gray, paper_w, paper_h, rotate="auto", fit=True):
     """orient + shrink-to-fit (never enlarge) for raster/image input; returns (page, scaled?)"""
-    from PIL import Image
     g = orient(gray, rotate)
     scale = min(1.0, paper_w / g.shape[1], paper_h / g.shape[0])
     if not fit or scale >= 0.99:
         return g, False
+    from PIL import Image
     size = (max(1, int(g.shape[1] * scale)), max(1, int(g.shape[0] * scale)))
-    return np.asarray(Image.fromarray(g).resize(size, Image.LANCZOS), dtype=np.uint8), True
+    return np.asarray(Image.fromarray(rows.whole(g)).resize(size, Image.LANCZOS), dtype=np.uint8), True
 
 
 def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto", rotate="auto", fit=True,
@@ -397,16 +423,17 @@ def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto",
     if raster:
         with open(path, "rb") as f:
             data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)    # read as needed, not loaded into memory
-        reader = iter_pwg if head[:4] == b"RaS2" else iter_urf
+        reader = _pwg_pages if head[:4] == b"RaS2" else _urf_pages
         count = struct.unpack(">I", data[8:12])[0] or None if head == b"UNIRAST\x00" else None
         if count is None:                 # counted up to just over max_pages selected pages
             count = chosen = 0
-            for _ in reader(data):
+            for lines, _, _ in reader(data):
+                lines.skip()               # checked, not decoded
                 count += 1
                 chosen += selected(count, page_ranges)
                 if max_pages is not None and chosen > max_pages:
                     break
-        raw = reader(data)
+        raw = ((lines.page(), xdpi, ydpi) for lines, xdpi, ydpi in reader(data))   # decoded as the rows are taken
     else:
         count, raw = 1, read_image(path)
     count = sum(1 for n in range(1, count + 1) if selected(n, page_ranges))
