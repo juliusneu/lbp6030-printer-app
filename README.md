@@ -75,13 +75,17 @@ macOS settings:
 IPP client (iPhone, Mac) -> server.py: IPP operations, Bonjour (dns-sd), one job at a time
   ipp.py        IPP message format
   worker.py     converts one job in a process of its own, page by page
-  render.py     page -> 8-bit gray at 600 dpi (Quartz for PDF, PWG/Apple Raster readers; line decoding in C
-                from native/raster.c)
+  render.py     page -> 8-bit gray at 600 dpi (Quartz for PDF, PWG/Apple Raster readers)
   screens.py    black stays solid, grays get a halftone screen and tone curve
-  bandcodec.py  band compression (in C from native/bandcodec.c, built on first use; Python if no compiler)
+  bandcodec.py  band compression
   jobwriter.py  print job, written page by page: page count and size come last
   device.py     send it to TCP 9100 as it comes, follow the printer over SNMP; check whole jobs
 ```
+A page goes through these steps a few hundred rows at a time (rows.py), so a job of PDF or 600 dpi raster pages
+needs about the same memory however long it is (raster pages that are resized or turned, and photos, are still made whole).
+The inner loops (band compression and check, raster line decoding, the anti-aliasing snap, the halftone
+masks and levels) are in C, in `native/`, built by native.py on first use; their Python versions are used without a
+C compiler and are the reference the tests compare with.
 The data format is described in [docs/PROTOCOL.md](docs/PROTOCOL.md); the evidence for the compression rules is
 in [docs/compression-notes.md](docs/compression-notes.md).
 
