@@ -9,6 +9,8 @@ import sys
 
 import numpy as np
 
+from . import native
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUARTZ_SRC = os.path.join(HERE, "..", "quartz", "quartz_render.swift")
 QUARTZ_BIN = os.path.join(HERE, "..", "build", "quartz_render")
@@ -162,20 +164,33 @@ def _check_size(width, height):
 def _unpack_lines(data, pos, width, height, bpp_bytes, urf):
     """PackBits-style line coding of PWG Raster and URF: a line-repeat byte (n -> n+1 lines), then
     0..127 = next pixel n+1 times, 129..255 = 257-n literal pixels, 128 = 129 literal pixels (PWG) or white to the
-    end of the line (URF)."""
+    end of the line (URF). -> (rows, position after them)"""
     _check_size(width, height)
+    out = np.empty((height, width * bpp_bytes), dtype=np.uint8)
+    pos, _ = _unpack(data, pos, width * bpp_bytes, bpp_bytes, urf, out, height)
+    return out, pos
+
+
+def _unpack(data, pos, line_bytes, bpp, urf, out, rows):
+    """`rows` lines from data[pos] into out (None: only skipped) -> (position after them, how many more times the last
+    line repeats); in C (native/raster.c) if available"""
+    if native.library():
+        pos, left = native.unpack(data, pos, line_bytes, bpp, urf, out, rows)
+        if pos < 0:
+            raise ValueError("truncated raster data")
+        return pos, left
     try:
-        return _unpack(data, pos, width, height, bpp_bytes, urf)
+        return _unpack_python(data, pos, line_bytes, bpp, urf, out, rows)
     except IndexError:
         raise ValueError("truncated raster data") from None
 
 
-def _unpack(data, pos, width, height, bpp_bytes, urf):
-    line_bytes = width * bpp_bytes
-    out = np.empty((height, line_bytes), dtype=np.uint8)
-    white = b"\xff" * bpp_bytes
-    y = 0
-    while y < height:
+def _unpack_python(data, pos, line_bytes, bpp, urf, out, rows):
+    """_unpack without the C library: the reference. A pixel or literal cut off by the end of the data adds the bytes
+    there are."""
+    white = b"\xff" * bpp
+    y = repeat = done = 0
+    while y < rows:
         repeat = data[pos] + 1
         pos += 1
         line = bytearray()
@@ -183,19 +198,19 @@ def _unpack(data, pos, width, height, bpp_bytes, urf):
             c = data[pos]
             pos += 1
             if c < 128:
-                line += data[pos:pos + bpp_bytes] * (c + 1)
-                pos += bpp_bytes
+                line += data[pos:pos + bpp] * (c + 1)
+                pos += bpp
             elif c == 128 and urf:
-                line += white * ((line_bytes - len(line)) // bpp_bytes)
+                line += white * ((line_bytes - len(line)) // bpp)
             else:
                 n = 257 - c
-                line += data[pos:pos + n * bpp_bytes]
-                pos += n * bpp_bytes
-        row = np.frombuffer(bytes(line[:line_bytes]), dtype=np.uint8)
-        for _ in range(min(repeat, height - y)):
-            out[y] = row
-            y += 1
-    return out, pos
+                line += data[pos:pos + n * bpp]
+                pos += n * bpp
+        done = min(repeat, rows - y)
+        if out is not None:
+            out[y:y + done] = np.frombuffer(bytes(line[:line_bytes]), dtype=np.uint8)
+        y += done
+    return pos, repeat - done
 
 
 def _to_gray(rows, width, bpp_bytes, white_is_zero=False):

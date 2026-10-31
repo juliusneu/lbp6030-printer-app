@@ -40,8 +40,8 @@ if ! "$VENV/bin/python3" -c "import numpy, PIL" 2>/dev/null; then
     "$VENV/bin/python3" -m pip install --quiet numpy pillow
 fi
 "$VENV/bin/python3" -c "import numpy, PIL"
-# the band compression in C (native/bandcodec.c), else the slower Python version is used
-(cd "${DIR:h}" && "$VENV/bin/python3" -c "from lbp6030 import native; native.library() or print('C compiler not available: using the Python band compression')")
+# band compression and raster decoding in C (native/), else the slower Python versions are used
+(cd "${DIR:h}" && "$VENV/bin/python3" -c "from lbp6030 import native; native.library() or print('C compiler not available: using the Python versions')")
 
 # The launcher is only rebuilt when launcher.swift changes: a rebuilt app is a new app to macOS, which would ask for
 # the Local Network permission again.

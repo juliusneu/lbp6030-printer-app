@@ -194,6 +194,35 @@ class Raster(unittest.TestCase):
         data = b"UNIRAST\x00" + struct.pack(">I", 1) + bytes(hdr) + bytes(body)
         self.assertTrue(np.array_equal(render.read_urf(data)[0][0], g))
 
+    @unittest.skipUnless(native.library(), "no C compiler")
+    def test_c_decoder_matches_python(self):
+        """the C line decoder gives exactly what the Python reference gives: rows, position, repeats left over, and
+        the same refusal of cut-off data, also when only skipping"""
+        rng = np.random.default_rng(3)
+        for trial in range(400):
+            bpp, urf = int(rng.choice([1, 3, 4])), trial % 2 == 0
+            line_bytes, rows = int(rng.integers(1, 60)) * bpp, int(rng.integers(1, 30))
+            data = bytearray()
+            while len(data) < rows * line_bytes:
+                data.append(int(rng.choice([0, 1, 5, 255])))                   # line repeat
+                for _ in range(int(rng.integers(1, 6))):
+                    c = int(rng.choice([0, 3, 127, 128, 129, 200, 255]))
+                    n = (c + 1 if c < 128 else 129 if c == 128 else 257 - c) * bpp
+                    data += bytes([c]) + rng.integers(0, 256, bpp if c < 128 else 0 if urf and c == 128 else n,
+                                                      dtype=np.uint8).tobytes()
+            for d in (bytes(data), bytes(data[:int(rng.integers(0, len(data)))])):
+                for out in (True, False):
+                    res = []
+                    for f in (native.unpack, render._unpack_python):
+                        rows_out = np.full((rows, line_bytes), 7, np.uint8) if out else None
+                        try:
+                            pos, left = f(d, 0, line_bytes, bpp, urf, rows_out, rows)
+                        except IndexError:
+                            pos, left = -1, 0
+                        res.append((pos, left if pos >= 0 else 0, None if rows_out is None or pos < 0
+                                    else rows_out.tobytes()))
+                    self.assertEqual(res[0], res[1])
+
 
 class Media(unittest.TestCase):
     def test_names(self):

@@ -75,7 +75,8 @@ macOS settings:
 IPP client (iPhone, Mac) -> server.py: IPP operations, Bonjour (dns-sd), one job at a time
   ipp.py        IPP message format
   worker.py     converts one job in a process of its own, page by page
-  render.py     page -> 8-bit gray at 600 dpi (Quartz for PDF, PWG/Apple Raster readers)
+  render.py     page -> 8-bit gray at 600 dpi (Quartz for PDF, PWG/Apple Raster readers; line decoding in C
+                from native/raster.c)
   screens.py    black stays solid, grays get a halftone screen and tone curve
   bandcodec.py  band compression (in C from native/bandcodec.c, built on first use; Python if no compiler)
   jobwriter.py  print job, written page by page: page count and size come last
