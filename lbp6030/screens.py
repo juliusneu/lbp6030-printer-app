@@ -151,29 +151,31 @@ def render_native(gray600, rows400, toner_save=False, thin_boost=0.25, chunk=512
         return res
 
     out = np.empty((rows400, w), dtype=np.uint8)
-    gray = np.empty((rows400, w), dtype=bool)         # at least half of the pixel is gray: its full source pixel
+    gray = []                                         # chunks with gray (at least half of a pixel: its full source)
     for k0 in range(0, rows400, chunk):
         full, half = rows600(full_rows[k0:k0 + chunk]), rows600(half_rows[k0:k0 + chunk])
         out[k0:k0 + chunk] = _LUT[(full == 0).view(np.uint8) * 2 + (half == 0)]
-        gray[k0:k0 + chunk] = (full > 0) & (full < 255)
-    if not gray.any():                                # black and white only (text)
+        if ((full > 0) & (full < 255)).any():
+            gray.append(k0)
+    if not gray:                                      # black and white only (text)
         return out
     tile = native_tile()
     offset = tiled(np.searchsorted(np.unique(tile), tile) << 16, 0, 0, 16, w)   # threshold index * 65536
     reach = 2 * 3 + 14                                # split_gray below looks this many rows away
-    for k0 in range(0, rows400, chunk):
+    for k0 in gray:
         k1 = min(rows400, k0 + chunk)
-        if not gray[k0:k1].any():
-            continue
         a, b = max(0, k0 - reach), min(rows400, k1 + reach)
-        areas, thin = (x[k0 - a:k1 - a] for x in split_gray(gray[a:b], (3, 4), (14, 20)))
-        key = rows600(full_rows[k0:k1]).astype(np.intp) << 8 | rows600(half_rows[k0:k1])
+        full = rows600(full_rows[a:b])
+        areas, thin = split_gray((full > 0) & (full < 255), (3, 4), (14, 20))
         n = int(round(1.0 / (2 * tiled(tile, k0, 0, min(16, k1 - k0), min(16, w)).min())))
         solid, screened = _native_levels(toner_save, thin_boost, n)
-        if areas.any():
-            np.copyto(out[k0:k1], np.take(screened, key + offset[np.arange(k0, k1) % 16]), where=areas)
-        if thin.any():
-            np.copyto(out[k0:k1], np.take(solid, key), where=thin)
+        for r0 in range(k0, k1, 128):                 # 128 rows at a time: index arrays take 8 bytes a pixel
+            r1, i = min(k1, r0 + 128), slice(r0 - a, min(k1, r0 + 128) - a)
+            key = full[i].astype(np.intp) << 8 | rows600(half_rows[r0:r1])
+            if areas[i].any():
+                np.copyto(out[r0:r1], np.take(screened, key + offset[np.arange(r0, r1) % 16]), where=areas[i])
+            if thin[i].any():
+                np.copyto(out[r0:r1], np.take(solid, key), where=thin[i])
     return out
 
 
@@ -196,22 +198,24 @@ def render_600_2bpp(gray600, toner_save=False, thin_boost=0.25, chunk=512):
     g = gray600
     h, w = g.shape
     v = np.empty((h, w), dtype=np.uint8)
-    gray = np.empty((h, w), dtype=bool)
+    gray = []                                         # chunks with gray
     for y0 in range(0, h, chunk):
         rows = g[y0:y0 + chunk]
         v[y0:y0 + chunk] = (rows == 0).view(np.uint8) * 3
-        gray[y0:y0 + chunk] = (rows > 0) & (rows < 255)
-    if not gray.any():                                # black and white only (text)
+        if ((rows > 0) & (rows < 255)).any():
+            gray.append(y0)
+    if not gray:                                      # black and white only (text)
         return v
     areas_on, thin_on = (x.ravel() for x in _dots_2bpp(toner_save, thin_boost))
     col = np.arange(w) % 8
     reach = 2 * 4 + 20                                # split_gray below looks this many rows away
-    for y0 in range(0, h, chunk):
+    for y0 in gray:
         y1 = min(h, y0 + chunk)
-        if not gray[y0:y1].any():
-            continue
         a, b = max(0, y0 - reach), min(h, y1 + reach)
-        areas, thin = (x[y0 - a:y1 - a] for x in split_gray(gray[a:b], (4, 4), (20, 20)))
-        idx = g[y0:y1].astype(np.intp) * 64 + (np.arange(y0, y1) % 8 * 8)[:, None] + col
-        v[y0:y1][(areas & areas_on[idx]) | (thin & thin_on[idx])] = 3
+        rows = g[a:b]
+        areas, thin = split_gray((rows > 0) & (rows < 255), (4, 4), (20, 20))
+        for r0 in range(y0, y1, 128):                 # 128 rows at a time: index arrays take 8 bytes a pixel
+            r1, i = min(y1, r0 + 128), slice(r0 - a, min(y1, r0 + 128) - a)
+            idx = rows[i].astype(np.intp) * 64 + (np.arange(r0, r1) % 8 * 8)[:, None] + col
+            v[r0:r1][(areas[i] & areas_on[idx]) | (thin[i] & thin_on[idx])] = 3
     return v

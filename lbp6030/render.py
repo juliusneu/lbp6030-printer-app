@@ -323,7 +323,12 @@ def snap_antialiasing(gray, dark=48, light=232, chunk=512):
         s = g[y:y + chunk]
         s[s <= dark] = 0
         s[s >= light] = 255
-    fringe = {}
+    fringe = {}                                                 # first row of a chunk -> its fringe, not snapped yet
+
+    def snap(y):
+        s, f = g[y:y + chunk], fringe.pop(y)
+        s[f & (s < 128)] = 0
+        s[f & (s >= 128)] = 255
     for y in range(0, h, chunk):
         a, b = max(0, y - 4), min(h, y + chunk + 4)            # the masks below look up to 4 rows away
         s = g[a:b]
@@ -331,10 +336,10 @@ def snap_antialiasing(gray, dark=48, light=232, chunk=512):
         if inter[y - a:y - a + chunk].any():
             large = dilate(erode(inter, 2, 2), 2, 2) & inter    # gray areas wider than ~5 px stay gray
             fringe[y] = (inter & ~large & dilate(s == 0, 1, 1))[y - a:y - a + chunk]
-    for y, f in fringe.items():                                 # after all fringes are found
-        s = g[y:y + chunk]
-        s[f & (s < 128)] = 0
-        s[f & (s >= 128)] = 255
+        for f in [f for f in fringe if f <= y - 4]:             # rows the next windows do not look at
+            snap(f)
+    for f in list(fringe):
+        snap(f)
     return g
 
 
@@ -359,7 +364,13 @@ def iter_document(path, content_type, paper_w, paper_h, tmpdir, renderer="auto",
     ct = (content_type or "").split(";")[0].strip().lower()
     if ct in ("application/pdf", "application/octet-stream", "") and head[:5] == b"%PDF-":
         count, pages, scale = iter_pdf(path, tmpdir, renderer, paper_w, paper_h, rotate, fit, page_ranges)
-        return count, (fit_gray(p, paper_w, paper_h, centre=scale < 1.0) for p in pages)
+
+        def fitted():
+            for p in pages:
+                p = fit_gray(p, paper_w, paper_h, centre=scale < 1.0)     # the rendered page is dropped here
+                yield p
+                del p
+        return count, fitted()
     raster = head[:4] == b"RaS2" or head == b"UNIRAST\x00"
     if raster:
         with open(path, "rb") as f:

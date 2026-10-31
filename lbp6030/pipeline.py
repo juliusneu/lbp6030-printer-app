@@ -11,18 +11,24 @@ MAX_BAND_STREAM = 30000
 
 def pack4(vals, ls):
     """(h, w) values 0..15 -> (h, ls) bytes, left pixel in the high nibble"""
-    h, w = vals.shape
-    out = np.zeros((h, ls * 2), dtype=np.uint8)
-    out[:, :w] = vals
-    return (out[:, 0::2] << 4) | out[:, 1::2]
+    return _pack(vals, ls, 4)
 
 
 def pack2(vals, ls):
     """(h, w) values 0..3 -> (h, ls) bytes, left pixel in the two high bits"""
+    return _pack(vals, ls, 2)
+
+
+def _pack(vals, ls, bpp, chunk=512):
     h, w = vals.shape
-    out = np.zeros((h, ls * 4), dtype=np.uint8)
-    out[:, :w] = vals
-    return (out[:, 0::4] << 6) | (out[:, 1::4] << 4) | (out[:, 2::4] << 2) | out[:, 3::4]
+    out = np.zeros((h, ls), dtype=np.uint8)
+    per = 8 // bpp
+    for y in range(0, h, chunk):                      # a few rows at a time: no page-size temporaries
+        v, o = vals[y:y + chunk], out[y:y + chunk]
+        for k in range(per):                          # pixel per * j + k -> byte j, shifted left by 8 - bpp * (k + 1)
+            px = v[:, k::per]
+            o[:, :px.shape[1]] |= px << (8 - bpp * (k + 1))
+    return out
 
 
 def encode_page(raster, ls, param=jobwriter.PARAM_4BPP, max_stream=MAX_BAND_STREAM, chunk=256):
