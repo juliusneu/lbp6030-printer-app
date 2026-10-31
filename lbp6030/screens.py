@@ -132,8 +132,8 @@ def _native_levels(toner_save, thin_boost, n):
     ink = np.where(w_gray > 0, s / np.maximum(w_gray, 1e-6), 0.0).astype(np.float32).astype(np.float64)
     d = tone(ink, tone_curve(toner_save))
     solid = np.maximum(black, flat_level(np.minimum(1.0, d + thin_boost) * (d > 0)))
-    screened = np.maximum(black, screen_native(d, np.unique(native_tile())[:, None], n))
-    return solid, screened.ravel()
+    screened = [np.maximum(black, screen_native(d, t, n)) for t in np.unique(native_tile())]   # (one at a time:
+    return solid, np.concatenate(screened)                                                    # 8 bytes an entry)
 
 
 def render_native(gray600, rows400, toner_save=False, thin_boost=0.25, chunk=512):
