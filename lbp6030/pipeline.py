@@ -1,7 +1,7 @@
 """Gray pages -> printer job: halftoning (screens), band compression (bandcodec), job writing (jobwriter)."""
 import numpy as np
 
-from . import bandcodec, jobwriter, screens
+from . import bandcodec, jobwriter, rows, screens
 from .render import fit_gray
 
 # Band records must stay below 32 KB: the printer silently drops pages with larger bands. Oversized bands are
@@ -33,32 +33,37 @@ def _pack(vals, ls, bpp, chunk=512):
 
 def encode_page(raster, ls, param=jobwriter.PARAM_4BPP, max_stream=MAX_BAND_STREAM, chunk=256):
     """(rows, ls) raster bytes -> band records (y, height, stream, last)"""
+    return list(_encode(rows.page(raster, chunk), ls, param, max_stream))
+
+
+def _encode(raster, ls, param, max_stream):
+    """band records of a raster page given in blocks of jobwriter.band_heights' chunk rows, as they are taken"""
     enc = bandcodec.BandEncoder(param)
-    heights = jobwriter.band_heights(raster.shape[0], ls, chunk=chunk)
-    recs, y = [], 0
-    for i, h in enumerate(heights):
-        recs += [(y + dy, hh, s, last) for dy, hh, s, last in
-                 enc.encode_fitted(raster[y:y + h].tobytes(), ls, h, i == len(heights) - 1, max_stream)]
-        y += h
-    return recs
+    y = 0
+    for block in raster.blocks:
+        dy = 0
+        for h in jobwriter.band_heights(len(block), ls, chunk=len(block)):
+            for y1, h1, s, last in enc.encode_fitted(block[dy:dy + h].tobytes(), ls, h, y + h == raster.shape[0],
+                                                     max_stream):
+                yield y + y1, h1, s, last
+            y, dy = y + h, dy + h
 
 
 def page_bands(page, bpp, toner_save=False, check=False):
-    """8-bit gray page at the paper size -> its band records in raster mode bpp (4 or 2)"""
+    """8-bit gray page at the paper size (an array or a rows.Page) -> its band records in raster mode bpp (4 or 2),
+    made a few rows at a time as they are taken"""
     h600, w600 = page.shape
     if bpp == 4:
-        ls = ((w600 * 4 + 31) // 32) * 4
-        raster = pack4(screens.render_native(page, -(-h600 * 2 // 3), toner_save=toner_save), ls)
-        param, chunk = jobwriter.PARAM_4BPP, 256
+        ls, param, chunk = ((w600 * 4 + 31) // 32) * 4, jobwriter.PARAM_4BPP, 256
+        levels = screens.render_native(rows.page(page), -(-h600 * 2 // 3), toner_save=toner_save, chunk=chunk)
     else:
-        ls = ((w600 * 2 + 31) // 32) * 4
-        raster = pack2(screens.render_600_2bpp(page, toner_save=toner_save), ls)
-        param, chunk = jobwriter.PARAM_2BPP, 384
-    bands = encode_page(raster, ls, param, chunk=chunk)
-    if check:                              # an encoder fault must not reach the printer
-        for y, h, s, last in bands:
+        ls, param, chunk = ((w600 * 2 + 31) // 32) * 4, jobwriter.PARAM_2BPP, 384
+        levels = screens.render_600_2bpp(rows.page(page), toner_save=toner_save, chunk=chunk)
+    raster = rows.Page((levels.shape[0], ls), (_pack(v, ls, bpp) for v in levels.blocks))
+    for y, h, s, last in _encode(raster, ls, param, MAX_BAND_STREAM):
+        if check:                          # an encoder fault must not reach the printer
             bandcodec.check_band(s, ls, h, param)
-    return [jobwriter.band_record(w600, h, y, s, last, param=param) for (y, h, s, last) in bands]
+        yield jobwriter.band_record(w600, h, y, s, last, param=param)
 
 
 def build_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery", copies=1, collate=True, options=None,
@@ -69,7 +74,7 @@ def build_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery",
     bpp = jobwriter.job_bpp(media, media_type, options)
     pages = []
     for gray in pages_gray600:
-        pages.append(page_bands(fit_gray(gray, w600, h600, centre=centre), bpp, toner_save))
+        pages.append(list(page_bands(fit_gray(gray, w600, h600, centre=centre), bpp, toner_save)))
         del gray                           # not kept while the next page is read
     return jobwriter.build_job(pages, media=media, media_type=media_type, bpp=bpp, copies=copies, collate=collate,
                             options=options, **job_kw)
@@ -78,7 +83,7 @@ def build_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery",
 def stream_gray(pages_gray600, media="iso_a4_210x297mm", media_type="stationery", copies=1, options=None,
                 toner_save=False, centre=False, stop=lambda: False, **job_kw):
     """build_gray (uncollated copies) in pieces, see jobwriter.job_stream: each page is encoded when the job gets to
-    it, and its bands are checked before it is sent"""
+    it, a few rows at a time, and its bands are checked before it is sent"""
     w600, h600 = jobwriter.PAPER[media][2:4]
     bpp = jobwriter.job_bpp(media, media_type, options)
 

@@ -7,6 +7,8 @@ import functools
 
 import numpy as np
 
+from . import rows
+
 # Nominal ink -> ink sent to the printer. Lifts light grays (otherwise invisible) and keeps white text on
 # dark gray readable.
 TONE = [(0.0, 0.0), (0.05, 0.12), (0.10, 0.16), (0.25, 0.27), (0.50, 0.47), (0.75, 0.68), (0.90, 0.84),
@@ -138,45 +140,50 @@ def render_native(gray600, rows400, toner_save=False, thin_boost=0.25, chunk=512
     """Page for the 4 bpp 600x400 mode -> levels 0..14. Black keeps the area mapping of 1.5 source rows per
     output row (levels 0/4/9/14); gray areas are averaged onto the 400-dpi rows and
     screened where at least half of a pixel is gray; thin gray features are solid, darkened by thin_boost.
-    Rows are done `chunk` at a time; gray levels come from tables over the two source pixels of an output pixel."""
-    h600, w = gray600.shape
+    The page is an array or a rows.Page; the levels come back as the same kind, made `chunk` rows at a time. Gray
+    levels come from tables over the two source pixels of an output pixel."""
+    page = rows.Page((rows400, gray600.shape[1]), _native(rows.Window(gray600), rows400, toner_save, thin_boost, chunk))
+    return rows.like(gray600, page)
+
+
+def _native(src, rows400, toner_save, thin_boost, chunk):
+    h600, w = src.shape
     k = np.arange(rows400)
     m, even = k // 2, (k % 2) == 0
     full_rows, half_rows = np.where(even, 3 * m, 3 * m + 1), np.where(even, 3 * m - 1, 3 * m + 2)
-
-    def rows600(r):                           # source rows, white outside the page
-        res = np.full((len(r), w), 255, dtype=np.uint8)
-        ok = (r >= 0) & (r < h600)
-        res[ok] = gray600[r[ok]]
-        return res
-
-    out = np.empty((rows400, w), dtype=np.uint8)
-    gray = []                                         # chunks with gray (at least half of a pixel: its full source)
-    for k0 in range(0, rows400, chunk):
-        full, half = rows600(full_rows[k0:k0 + chunk]), rows600(half_rows[k0:k0 + chunk])
-        out[k0:k0 + chunk] = _LUT[(full == 0).view(np.uint8) * 2 + (half == 0)]
-        if ((full > 0) & (full < 255)).any():
-            gray.append(k0)
-    if not gray:                                      # black and white only (text)
-        return out
-    tile = native_tile()
-    offset = tiled(np.searchsorted(np.unique(tile), tile) << 16, 0, 0, 16, w)   # threshold index * 65536
     reach = 2 * 3 + 14                                # split_gray below looks this many rows away
-    for k0 in gray:
+    tile = offset = None
+    for k0 in range(0, rows400, chunk):
         k1 = min(rows400, k0 + chunk)
         a, b = max(0, k0 - reach), min(rows400, k1 + reach)
-        full = rows600(full_rows[a:b])
-        areas, thin = split_gray((full > 0) & (full < 255), (3, 4), (14, 20))
-        n = int(round(1.0 / (2 * tiled(tile, k0, 0, min(16, k1 - k0), min(16, w)).min())))
-        solid, screened = _native_levels(toner_save, thin_boost, n)
-        for r0 in range(k0, k1, 128):                 # 128 rows at a time: index arrays take 8 bytes a pixel
-            r1, i = min(k1, r0 + 128), slice(r0 - a, min(k1, r0 + 128) - a)
-            key = full[i].astype(np.intp) << 8 | rows600(half_rows[r0:r1])
-            if areas[i].any():
-                np.copyto(out[r0:r1], np.take(screened, key + offset[np.arange(r0, r1) % 16]), where=areas[i])
-            if thin[i].any():
-                np.copyto(out[r0:r1], np.take(solid, key), where=thin[i])
-    return out
+        hi = min(h600, max(full_rows[b - 1], half_rows[k1 - 1]) + 1)       # the source rows used for k0..k1
+        lo = min(hi, max(0, min(full_rows[a], half_rows[k0])))
+        win = src(lo, hi)
+
+        def rows600(r):                               # source rows, white outside the page
+            res = np.full((len(r), w), 255, dtype=np.uint8)
+            ok = (r >= 0) & (r < h600)
+            res[ok] = win[r[ok] - lo]
+            return res
+        full = rows600(full_rows[k0:k1])
+        out = _LUT[(full == 0).view(np.uint8) * 2 + (rows600(half_rows[k0:k1]) == 0)]
+        if ((full > 0) & (full < 255)).any():         # gray: at least half of a pixel (its full source)
+            if tile is None:
+                tile = native_tile()
+                offset = tiled(np.searchsorted(np.unique(tile), tile) << 16, 0, 0, 16, w)   # threshold index * 65536
+            full = rows600(full_rows[a:b])
+            areas, thin = split_gray((full > 0) & (full < 255), (3, 4), (14, 20))
+            n = int(round(1.0 / (2 * tiled(tile, k0, 0, min(16, k1 - k0), min(16, w)).min())))
+            solid, screened = _native_levels(toner_save, thin_boost, n)
+            for r0 in range(k0, k1, 128):             # 128 rows at a time: index arrays take 8 bytes a pixel
+                r1 = min(k1, r0 + 128)
+                i, o = slice(r0 - a, r1 - a), slice(r0 - k0, r1 - k0)
+                key = full[i].astype(np.intp) << 8 | rows600(half_rows[r0:r1])
+                if areas[i].any():
+                    np.copyto(out[o], np.take(screened, key + offset[np.arange(r0, r1) % 16]), where=areas[i])
+                if thin[i].any():
+                    np.copyto(out[o], np.take(solid, key), where=thin[i])
+        yield out
 
 
 @functools.lru_cache(maxsize=None)
@@ -194,28 +201,28 @@ def _dots_2bpp(toner_save, thin_boost):
 
 def render_600_2bpp(gray600, toner_save=False, thin_boost=0.25, chunk=512):
     """Page for the 2 bpp 600x600 mode -> values 0 or 3. No row conversion in this mode, so a 45-degree 106 lpi
-    clustered screen works without stripes; thin gray features get a fine 4x4 dither of the darkened ink."""
-    g = gray600
-    h, w = g.shape
-    v = np.empty((h, w), dtype=np.uint8)
-    gray = []                                         # chunks with gray
-    for y0 in range(0, h, chunk):
-        rows = g[y0:y0 + chunk]
-        v[y0:y0 + chunk] = (rows == 0).view(np.uint8) * 3
-        if ((rows > 0) & (rows < 255)).any():
-            gray.append(y0)
-    if not gray:                                      # black and white only (text)
-        return v
-    areas_on, thin_on = (x.ravel() for x in _dots_2bpp(toner_save, thin_boost))
-    col = np.arange(w) % 8
+    clustered screen works without stripes; thin gray features get a fine 4x4 dither of the darkened ink. The page is
+    an array or a rows.Page; the values come back as the same kind, made `chunk` rows at a time."""
+    return rows.like(gray600, rows.Page(gray600.shape, _dots(rows.Window(gray600), toner_save, thin_boost, chunk)))
+
+
+def _dots(src, toner_save, thin_boost, chunk):
+    h, w = src.shape
     reach = 2 * 4 + 20                                # split_gray below looks this many rows away
-    for y0 in gray:
+    areas_on = thin_on = col = None
+    for y0 in range(0, h, chunk):
         y1 = min(h, y0 + chunk)
         a, b = max(0, y0 - reach), min(h, y1 + reach)
-        rows = g[a:b]
-        areas, thin = split_gray((rows > 0) & (rows < 255), (4, 4), (20, 20))
-        for r0 in range(y0, y1, 128):                 # 128 rows at a time: index arrays take 8 bytes a pixel
-            r1, i = min(y1, r0 + 128), slice(r0 - a, min(y1, r0 + 128) - a)
-            idx = rows[i].astype(np.intp) * 64 + (np.arange(r0, r1) % 8 * 8)[:, None] + col
-            v[r0:r1][(areas[i] & areas_on[idx]) | (thin[i] & thin_on[idx])] = 3
-    return v
+        g = src(a, b)
+        own = g[y0 - a:y1 - a]
+        v = (own == 0).view(np.uint8) * 3
+        if ((own > 0) & (own < 255)).any():           # gray
+            if areas_on is None:
+                areas_on, thin_on = (x.ravel() for x in _dots_2bpp(toner_save, thin_boost))
+                col = np.arange(w) % 8
+            areas, thin = split_gray((g > 0) & (g < 255), (4, 4), (20, 20))
+            for r0 in range(y0, y1, 128):             # 128 rows at a time: index arrays take 8 bytes a pixel
+                r1, i = min(y1, r0 + 128), slice(r0 - a, min(y1, r0 + 128) - a)
+                idx = g[i].astype(np.intp) * 64 + (np.arange(r0, r1) % 8 * 8)[:, None] + col
+                v[r0 - y0:r1 - y0][(areas[i] & areas_on[idx]) | (thin[i] & thin_on[idx])] = 3
+        yield v

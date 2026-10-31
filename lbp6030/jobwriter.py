@@ -169,11 +169,11 @@ def pdl_page_header(w600, h600):
 
 
 def pdl_page_body(band_records, bpp=4):
-    parts = [b"\x61\xE6\x80" + bytes([bpp]) + b"\xE5\x00"]
+    """the parts of a page body, as its band records are taken"""
+    yield b"\x61\xE6\x80" + bytes([bpp]) + b"\xE5\x00"
     for rec in band_records:
-        parts += list(rec)
-    parts.append(b"\x13")
-    return parts
+        yield from rec
+    yield b"\x13"
 
 
 def data_packets(pdl, flags=0x02):
@@ -308,10 +308,10 @@ def job_stream(pages, media="iso_a4_210x297mm", job_name="document", user="user"
                client_id=None, computer="lbp6030-printer-app", time_bytes=None, media_type="stationery", bpp=None,
                copies=1, options=None, stop=lambda: False):
     """build_job in pieces, for sending while pages are encoded: yields (bytes, sheets, end) for the header with the
-    first page, each further page, and the trailer (end=True). Pages are taken one at a time. Once stop() is true,
-    or taking a page raises, the job ends after the pages so far, with a trailer that counts them; the exception is
-    raised after it. Nothing is yielded for a document without pages. Copies are uncollated (header field); collated
-    copies send the whole job again."""
+    first page, each further page, and the trailer (end=True). Pages are taken one at a time, and a page's band
+    records (an iterable) as its piece is made. Once stop() is true, or taking a page or its bands raises, the job ends
+    after the pages so far, with a trailer that counts them; the exception is raised after it. Nothing is yielded for
+    a document without pages. Copies are uncollated (header field); collated copies send the whole job again."""
     if bpp is None:
         bpp = job_bpp(media, media_type, options)
     pending = _job_head(media, job_name, user, host, client_id, computer, time_bytes, media_type, bpp, copies, False,
@@ -319,13 +319,13 @@ def job_stream(pages, media="iso_a4_210x297mm", job_name="document", user="user"
     pages, size, n, error = iter(pages), 0, 0, None
     while not stop():
         try:
-            bands = next(pages)
-        except StopIteration:
-            break
+            bands = next(pages, None)
+            if bands is None:
+                break
+            piece, pending = pending + _job_page(n, bands, media, bpp), b""
         except Exception as e:  # noqa: BLE001
             error = e
             break
-        piece, pending = pending + _job_page(n, bands, media, bpp), b""
         size, n = size + len(piece), n + 1
         yield piece, copies, False
     if n:
