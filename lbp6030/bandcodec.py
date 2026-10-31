@@ -188,54 +188,66 @@ class BandEncoder:
 
 _NUM = "0(?:0|1[01])|10[01]{2}|110[01]{3}|1110[01]{4}|11110[01]{5}|111110[01]{6}|111111"
 # the token grammar, a prefix code: R0 number | REPBYTE 4 bits | BYTE 8 bits | R2 | R3 | R4 | R5 number | ZEROBYTE |
-# PREFIX number | END 2 bits | 8 ones (no operation)
-TOKEN = re.compile(f"0({_NUM})|10([01]{{4}})|1101([01]{{8}})|1100({_NUM})|1110({_NUM})|11110({_NUM})"
-                   f"|111110({_NUM})|(11111101)|11111100({_NUM})|11111110([01]{{2}})|(11111111)")
-NUM = {format(c[0], f"0{c[1]}b"): v for v, c in enumerate(NUMBER)}
+# PREFIX number | END 2 bits | 8 ones (no operation). One group: re.split returns the tokens and the bits between them.
+TOKENS = re.compile(f"(0(?:{_NUM})|10[01]{{4}}|1101[01]{{8}}|1100(?:{_NUM})|1110(?:{_NUM})|11110(?:{_NUM})"
+                    f"|111110(?:{_NUM})|11111101|11111100(?:{_NUM})|11111110[01]{{2}}|11111111)")
+R0, R2, R3, R4, R5, RB, BY, ZB, PF, END, NOP = range(11)          # token kinds, copies first
+_codes = [format(c[0], f"0{c[1]}b") for c in NUMBER]
+_tokens = ([(op + _codes[v], kind, v) for kind, op in ((R0, "0"), (R2, "1100"), (R3, "1110"), (R4, "11110"),
+                                                      (R5, "111110"), (PF, "11111100")) for v in range(128)]
+           + [("10" + format(i, "04b"), RB, 15 - i) for i in range(16)]           # value: the stash entry
+           + [("1101" + format(b, "08b"), BY, 0) for b in range(256)]
+           + [("11111101", ZB, 0), ("11111111", NOP, 0)] + [("11111110" + format(e, "02b"), END, 0) for e in range(4)])
+TOKEN_ID = {t: i for i, (t, _, _) in enumerate(_tokens)}
+KIND = np.array([k for _, k, _ in _tokens], dtype=np.int8)
+VALUE = np.array([v for _, _, v in _tokens], dtype=np.int64)
 ENDED = "stream ended before the end marker"
 
 
 def check_band(stream, ls, lines, param):
     """decode_band without building the raster: the same FormatError for a malformed stream, else the band size.
-    Every check depends only on lengths (output, stash fill, distances), so the bytes are not needed."""
+    Every check depends only on lengths (output, stash fill, distances), so all tokens are checked at once."""
     d = distances(param, ls)
-    dist = {1: d["R0"], 4: d["R2"], 5: d["R3"], 6: d["R4"], 7: d["R5"]}     # token group of a copy -> distance
     total = ls * lines
-    n_out = stash = prefix = pos = 0
     raw = bytes(stream).translate(XOR_TABLE)
     bits = format(int.from_bytes(raw, "big"), f"0{len(raw) * 8}b") if raw else ""
-    for m in TOKEN.finditer(bits):
-        if m.start() != pos:                          # an incomplete token at the end
-            raise FormatError(ENDED)
-        pos = m.end()
-        g = m.lastindex
-        if g in dist:                                 # copy
-            n = prefix + NUM[m.group(g)]
-            prefix = 0
-            back = dist[g]
-            if n_out - back < 0 or n_out + n > total:
-                raise FormatError("copy outside the band")
-            if back <= 0 < n:                         # decode_band reads past its output (odd parameter bytes)
-                raise IndexError("bytearray index out of range")
-            n_out += n
-            if g == 4:
-                dist[1], dist[4] = dist[4], dist[1]
-            elif g == 7:
-                dist[5], dist[7] = dist[7], dist[5]
-        elif g in (2, 3, 8):                          # stash entry, byte, zero byte
-            if g == 2 and 15 - int(m.group(2), 2) >= stash:
-                raise FormatError("stash entry not written in this band")
-            if g != 2 and stash < 16:
-                stash += 1
-            n_out += 1
-            if n_out > total:
-                raise FormatError("band overrun")
-        elif g == 9:
-            prefix = 128 * NUM[m.group(9)]
-        elif g == 10:
-            break
-    else:
+    parts = TOKENS.split(bits)                                        # between, token, between, ..., between
+    ids = np.fromiter(map(TOKEN_ID.__getitem__, parts[1::2]), dtype=np.int16)
+    gap = len(ids)                       # the first token after bits that are no token (an incomplete one)
+    if any(parts[:-1:2]):
+        gap = next(i for i, between in enumerate(parts[:-1:2]) if between)
+    ends = np.flatnonzero(KIND[ids] == END)
+    end = ends[0] if len(ends) else len(ids)
+    kind, val = KIND[ids[:min(gap, end)]], VALUE[ids[:min(gap, end)]]
+    i = np.arange(len(kind))
+    copy = kind <= R5
+    last_pf = np.maximum.accumulate(np.where(kind == PF, i, -1))      # PREFIX * 128 adds to the next copy
+    prev_copy = np.full(len(kind), -1)
+    prev_copy[1:] = np.maximum.accumulate(np.where(copy, i, -1))[:-1]
+    count = np.where(copy, val + np.where(last_pf > prev_copy, 128 * val[np.maximum(last_pf, 0)], 0), 0)
+    literal = (kind >= RB) & (kind <= ZB)
+    made = count + literal
+    before = np.cumsum(made) - made                                   # bytes decoded before each token
+    swap2 = (np.cumsum(kind == R2) - (kind == R2)) % 2 == 1          # R2 swaps the R0/R2 distances after it
+    swap5 = (np.cumsum(kind == R5) - (kind == R5)) % 2 == 1          # R5 the R3/R5 ones
+    back = np.select([kind == R0, kind == R2, kind == R3, kind == R4, kind == R5],
+                     [np.where(swap2, d["R2"], d["R0"]), np.where(swap2, d["R0"], d["R2"]),
+                      np.where(swap5, d["R5"], d["R3"]), d["R4"], np.where(swap5, d["R3"], d["R5"])])
+    outside = copy & ((before < back) | (before + count > total))
+    ahead = copy & ~outside & (back <= 0) & (count > 0)              # decode_band reads past its output
+    added = (kind == BY) | (kind == ZB)
+    unwritten = (kind == RB) & (val >= np.minimum(16, np.cumsum(added) - added))
+    overrun = literal & ~unwritten & (before >= total)
+    bad = outside | ahead | unwritten | overrun
+    if bad.any():                                                     # the first error, as decode_band finds it
+        j = int(bad.argmax())
+        if ahead[j]:
+            raise IndexError("bytearray index out of range")
+        raise FormatError("copy outside the band" if outside[j] else
+                          "stash entry not written in this band" if unwritten[j] else "band overrun")
+    if gap <= end or end == len(ids):
         raise FormatError(ENDED)
+    n_out = int(made.sum())
     if n_out != total:
         raise FormatError(f"band decoded to {n_out} bytes, expected {total}")
     return total
