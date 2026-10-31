@@ -200,7 +200,7 @@ class Raster(unittest.TestCase):
         rng = np.random.default_rng(8)
         for trial in range(300):
             rows_, w = int(rng.integers(1, 40)), int(rng.integers(1, 50))
-            win = rng.choice([0, 0, 10, 48, 49, 100, 127, 128, 200, 231, 232, 255, 255, 255], (rows_, w)).astype(np.uint8)
+            win = rng.choice([0, 0, 10, 48, 49, 100, 127, 128, 200, 231, 232, 255, 255], (rows_, w)).astype(np.uint8)
             if trial % 3 == 0:
                 win[rng.random((rows_, w)) < 0.7] = 128                    # gray areas
             y = int(rng.integers(0, rows_))

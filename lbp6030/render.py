@@ -226,28 +226,28 @@ def _check_size(width, height):
         raise ValueError(f"page of {width} x {height} pixels is too large")
 
 
-def _unpack(data, pos, line_bytes, bpp, urf, out, rows):
+def _unpack(data, pos, line_bytes, bpp, urf, out, count):
     """PackBits-style line coding of PWG Raster and URF: a line-repeat byte (n -> n+1 lines), then
     0..127 = next pixel n+1 times, 129..255 = 257-n literal pixels, 128 = 129 literal pixels (PWG) or white to the
-    end of the line (URF). `rows` lines from data[pos] into out (None: only skipped) -> (position after them, how many
+    end of the line (URF). count lines from data[pos] into out (None: only skipped) -> (position after them, how many
     more times the last line repeats); in C (native/raster.c) if available"""
     if native.library():
-        pos, left = native.unpack(data, pos, line_bytes, bpp, urf, out, rows)
+        pos, left = native.unpack(data, pos, line_bytes, bpp, urf, out, count)
         if pos < 0:
             raise ValueError("truncated raster data")
         return pos, left
     try:
-        return _unpack_python(data, pos, line_bytes, bpp, urf, out, rows)
+        return _unpack_python(data, pos, line_bytes, bpp, urf, out, count)
     except IndexError:
         raise ValueError("truncated raster data") from None
 
 
-def _unpack_python(data, pos, line_bytes, bpp, urf, out, rows):
+def _unpack_python(data, pos, line_bytes, bpp, urf, out, count):
     """_unpack without the C library: the reference. A pixel or literal cut off by the end of the data adds the bytes
     there are."""
     white = b"\xff" * bpp
     y = repeat = done = 0
-    while y < rows:
+    while y < count:
         repeat = data[pos] + 1
         pos += 1
         line = bytearray()
@@ -263,7 +263,7 @@ def _unpack_python(data, pos, line_bytes, bpp, urf, out, rows):
                 n = 257 - c
                 line += data[pos:pos + n * bpp]
                 pos += n * bpp
-        done = min(repeat, rows - y)
+        done = min(repeat, count - y)
         if out is not None:
             out[y:y + done] = np.frombuffer(bytes(line[:line_bytes]), dtype=np.uint8)
         y += done

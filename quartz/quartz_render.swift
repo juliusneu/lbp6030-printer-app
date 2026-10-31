@@ -1,7 +1,7 @@
 // Render PDF pages to 8-bit gray PGM files (255 = white) with Quartz, without anti-aliasing unless "aa" is given.
 // Used instead of poppler because poppler substitutes the regular face for non-embedded bold base fonts on macOS.
-// usage: quartz_render in.pdf out-prefix dpi [aa] [--pages first-last] [--turn auto|cw|ccw]   -> out-prefix-001.pgm, ...
-//        --turn: write the page turned by 90 degrees, as render.orient: ccw (auto: ccw if wider than tall) or cw
+// usage: quartz_render in.pdf out-prefix dpi [aa] [--pages first-last] [--turn auto|cw|ccw]   -> out-prefix-001.pgm,
+//        ...; --turn: write the page turned by 90 degrees, as render.orient: ccw (auto: ccw if wider than tall) or cw
 //        quartz_render --info in.pdf   -> one line per page: width height in points, as rendered (with /Rotate)
 // (built by lbp6030/render.py)
 import Foundation
@@ -36,7 +36,9 @@ if args.count == 3 && args[1] == "--info" {
     print(out, terminator: "")
     exit(0)
 }
-guard args.count >= 4 else { die("usage: quartz_render in.pdf out-prefix dpi [aa] [--pages first-last] [--turn auto|cw|ccw]") }
+guard args.count >= 4 else {
+    die("usage: quartz_render in.pdf out-prefix dpi [aa] [--pages first-last] [--turn auto|cw|ccw]")
+}
 let prefix = args[2]
 let dpi = Double(args[3]) ?? 600.0
 let aa = args.dropFirst(4).contains("aa")
@@ -84,7 +86,7 @@ for pn in stride(from: first, through: last, by: 1) {
         for y in 0..<h {
             out.append(Data(bytes: data.advanced(by: y * bpr), count: w))
         }
-    } else {                // row i of the turned page: column w - 1 - i top to bottom (ccw), column i bottom to top (cw)
+    } else {                // turned row i: column w - 1 - i top to bottom (ccw), column i bottom to top (cw)
         let src = data.assumingMemoryBound(to: UInt8.self)
         let (start, dx, dy) = mode == "ccw" ? (w - 1, -1, bpr) : ((h - 1) * bpr, 1, -bpr)   // turned (i, j) at
         var turned = [UInt8](repeating: 0, count: w * h)                                   // start + i dx + j dy

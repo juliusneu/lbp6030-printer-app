@@ -1,6 +1,6 @@
 """The band encoder and check (native/bandcodec.c), and the raster line decoder, snap_antialiasing, split_gray, the
-4 bpp halftone levels and packing (native/raster.c) in C, built with the system C compiler on first use. Without a compiler, or with
-LBP6030_NATIVE=0, the Python versions are used; both give the same results."""
+4 bpp halftone levels and packing (native/raster.c) in C, built with the system C compiler on first use. Without a
+compiler, or with LBP6030_NATIVE=0, the Python versions are used; both give the same results."""
 import ctypes
 import os
 import subprocess
@@ -34,23 +34,19 @@ def _build():
     lib.lbp_check.argtypes = [ctypes.c_char_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_char_p,
                               ctypes.POINTER(ctypes.c_long)]
     lib.lbp_check.restype = ctypes.c_int
-    lib.lbp_unpack.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int,
-                               ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_long)]
-    lib.lbp_unpack.restype = ctypes.c_long
-    lib.lbp_snap.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_int,
-                             ctypes.c_int, ctypes.c_void_p]
-    lib.lbp_snap.restype = ctypes.c_int
-    lib.lbp_black4.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long,
-                               ctypes.c_void_p, ctypes.c_void_p]
-    lib.lbp_black4.restype = ctypes.c_int
-    lib.lbp_gray4.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long,
-                              ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                              ctypes.c_void_p]
+    p, n, i = ctypes.c_void_p, ctypes.c_long, ctypes.c_int
+    lib.lbp_unpack.argtypes = [p, n, n, n, n, i, p, n, ctypes.POINTER(ctypes.c_long)]
+    lib.lbp_unpack.restype = n
+    lib.lbp_snap.argtypes = [p, n, n, n, n, i, i, p]
+    lib.lbp_snap.restype = i
+    lib.lbp_black4.argtypes = [p, n, n, n, n, n, p, p]
+    lib.lbp_black4.restype = i
+    lib.lbp_gray4.argtypes = [p, n, n, n, n, n] + [p] * 6
     lib.lbp_gray4.restype = None
-    lib.lbp_pack.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_long]
+    lib.lbp_pack.argtypes = [p, n, n, i, p, n]
     lib.lbp_pack.restype = None
-    lib.lbp_split_gray.argtypes = [ctypes.c_void_p] + [ctypes.c_long] * 8 + [ctypes.c_void_p, ctypes.c_void_p]
-    lib.lbp_split_gray.restype = ctypes.c_int
+    lib.lbp_split_gray.argtypes = [p] + [n] * 8 + [p, p]
+    lib.lbp_split_gray.restype = i
     return lib
 
 
@@ -68,6 +64,12 @@ def library():
                     if attempt == 0 and os.path.exists(LIB):         # a broken library: build it again
                         os.utime(LIB, (0, 0))
     return _lib or None
+
+
+def _ptr(a):
+    """the address of a C-contiguous array of bytes"""
+    assert a.flags.c_contiguous and a.dtype.itemsize == 1
+    return a.ctypes.data
 
 
 def encode(data, ls, lines, last, param, out=None):
@@ -93,27 +95,22 @@ def check(stream, ls, lines, param):
     return _lib.lbp_check(stream, len(stream), ls, lines, param, ctypes.byref(decoded)), decoded.value
 
 
-def unpack(data, pos, line_bytes, bpp, urf, out, rows):
-    """(position after the lines or -1, repeats left over): see lbp_unpack in native/raster.c; out: a C-contiguous
-    uint8 array of rows * line_bytes bytes, or None"""
+def unpack(data, pos, line_bytes, bpp, urf, out, count):
+    """(position after count lines or -1, repeats left over): see lbp_unpack in native/raster.c; out: a C-contiguous
+    uint8 array of count * line_bytes bytes, or None"""
     src = np.frombuffer(data, dtype=np.uint8)
     left = ctypes.c_long(0)
     pos = _lib.lbp_unpack(src.ctypes.data, len(src), pos, line_bytes, bpp, 1 if urf else 0,
-                          None if out is None else out.ctypes.data, rows, ctypes.byref(left))
+                          None if out is None else _ptr(out), count, ctypes.byref(left))
     return pos, left.value
 
 
 def snap(window, y, n, dark, light):
     """rows y..y+n of a window of rows (a C-contiguous uint8 array) snapped: see lbp_snap in native/raster.c"""
     out = np.empty((n, window.shape[1]), dtype=np.uint8)
-    if _lib.lbp_snap(window.ctypes.data, window.shape[0], window.shape[1], y, n, dark, light, out.ctypes.data):
+    if _lib.lbp_snap(_ptr(window), window.shape[0], window.shape[1], y, n, dark, light, _ptr(out)):
         raise MemoryError("lbp_snap")
     return out
-
-
-def _ptr(a):
-    assert a.flags.c_contiguous and a.dtype.itemsize == 1
-    return a.ctypes.data
 
 
 def black4(win, lo, h600, k0, k1, lut):
