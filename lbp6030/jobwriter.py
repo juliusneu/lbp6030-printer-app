@@ -328,6 +328,7 @@ def job_stream(pages, media="iso_a4_210x297mm", job_name="document", user="user"
             break
         size, n = size + len(piece), n + 1
         yield piece, copies, False
+        del piece                                     # not kept while the next page is encoded
     if n:
         yield trailer(n * copies, size), 0, True
     if error is not None:

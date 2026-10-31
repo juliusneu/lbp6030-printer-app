@@ -55,6 +55,7 @@ def stream_job(path, tmpdir, content_type="application/pdf", media="iso_a4_210x2
             if collated:
                 kept.append(piece)
             yield piece
+            del piece                      # not kept while the next page is encoded
         if not done[0] and not stop():
             raise ValueError("the document has no pages")
         for _ in range(copies - 1 if collated else 0):

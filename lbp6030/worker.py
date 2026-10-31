@@ -27,8 +27,9 @@ def main(params):
     signal.signal(signal.SIGUSR1, lambda *_: stop.append(True))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))      # a renderer started by subprocess.run is killed
 
-    def frame(kind, payload):
-        out.write(kind + struct.pack(">I", len(payload)) + payload)
+    def frame(kind, payload, head=b""):           # head: the start of the payload
+        out.write(kind + struct.pack(">I", len(head) + len(payload)) + head)
+        out.write(payload)
         out.flush()
     from . import printjob
     given = params.pop("tmpdir", None)
@@ -39,7 +40,8 @@ def main(params):
                                                 stop=lambda: bool(stop), **params)
             frame(b"C", str(count).encode())
             for data, sheets, end in pieces:
-                frame(b"E" if end else b"P", struct.pack(">I", sheets) + data)
+                frame(b"E" if end else b"P", data, struct.pack(">I", sheets))
+                del data                          # not kept while the next page is encoded
             signal.signal(signal.SIGUSR1, signal.SIG_IGN)   # a late stop must not end the process while it exits
     except BrokenPipeError:               # the printer app no longer listens: job canceled or app stopped
         return 0
