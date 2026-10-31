@@ -67,7 +67,7 @@ class Window:
             need = held + len(block) - skip
             if need > 0:
                 if self.buf is None or need > len(self.buf):
-                    buf = np.empty((need + BLOCK,) + self.shape[1:], dtype=np.uint8)
+                    buf = np.empty((need,) + self.shape[1:], dtype=np.uint8)
                     buf[:held] = self.buf[:held] if held else 0
                     self.buf = buf
                 self.buf[held:need] = block[skip:]
