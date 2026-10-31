@@ -15,12 +15,12 @@ def packets(buf):
 
 
 def pdl_from_job(buf):
-    out = bytearray()
+    view, parts = memoryview(buf), []
     for p in packets(buf):
         if p["op"] == 0x1A:
             assert p["payload"][:1] == b"\x01"
-            out += p["payload"][1:]
-    return bytes(out)
+            parts.append(view[p["off"] + 21:p["off"] + 20 + len(p["payload"])])     # the payload after its 01
+    return b"".join(parts)
 
 
 def tokens(d):
@@ -88,7 +88,7 @@ def parse_bands(d):
             band["param"] = d0[:8]
             band["flag"] = d0[8]
             band["nn"] = struct.unpack("<I", d0[9:13])[0]
-            band["stream"] = d0[13:13 + band["nn"]]
+            band["stream"] = memoryview(d0)[13:13 + band["nn"]]       # not a copy
             band["trailer"] = d0[13 + band["nn"]:]
             res.append(band)
             i = j
