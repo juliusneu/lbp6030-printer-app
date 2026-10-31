@@ -49,10 +49,19 @@ static void distances(const uint8_t *p, long ls, long d[5]) {      /* R0 R2 R3 R
     d[4] = p[1];
 }
 
-static long run(const uint8_t *a, long n, long p, long row_end, long d) {
+static long run(const uint8_t *a, long n, long p, long limit, long d) {      /* bytes from p equal to those d back */
     if (d <= 0 || d >= n || p < d)
         return 0;
-    long limit = row_end - p < MAX_COUNT ? row_end - p : MAX_COUNT, k = 0;
+    long k = 0;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    for (; k + 8 <= limit; k += 8) {                    /* 8 bytes at a time: the first unequal one */
+        uint64_t x, y;
+        memcpy(&x, a + p + k, 8);
+        memcpy(&y, a + p + k - d, 8);
+        if (x != y)
+            return k + (__builtin_ctzll(x ^ y) >> 3);
+    }
+#endif
     while (k < limit && a[p + k] == a[p + k - d])
         k++;
     return k;
@@ -68,9 +77,10 @@ long lbp_encode(const uint8_t *a, long ls, long lines, int last, const uint8_t *
     int in_stash = 0;
     distances(param, ls, d);
     while (p < n) {
-        long row_end = (p / ls + 1) * ls, r[5], longest = 0;
-        for (int c = 0; c < 5; c++) {
-            r[c] = run(a, n, p, row_end, d[c]);
+        long row_end = (p / ls + 1) * ls, limit = row_end - p < MAX_COUNT ? row_end - p : MAX_COUNT, r[5],
+             longest = 0;
+        for (int c = 0; c < 5 && longest < limit; c++) {     /* no later command can beat a copy to the limit */
+            r[c] = run(a, n, p, limit, d[c]);
             if (r[c] > longest)
                 longest = r[c];
         }
