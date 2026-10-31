@@ -382,7 +382,8 @@ def read_image(path):
     from PIL import Image, ImageOps
     im = Image.open(path)
     _check_size(*im.size)
-    dpi = im.info.get("dpi", (0, 0))[0] or 300
+    dpi = im.info.get("dpi", (0, 0))[0]
+    dpi = dpi if DPI[0] <= dpi <= DPI[1] else 300     # missing or implausible: assumed
     im = ImageOps.exif_transpose(im)              # photos stored sideways with an orientation tag
     if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
         im = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im.convert("RGBA"))   # transparent = paper
@@ -390,13 +391,19 @@ def read_image(path):
     return [(np.asarray(im, dtype=np.uint8).copy(), dpi, dpi)]
 
 
+DPI = (72, 2400)                # resolutions a client may send: any other is an error (raster) or unknown (photos)
+
+
 def to_600(gray, xdpi, ydpi):
     """resample a gray page to 600 x 600 dpi (no-op when it already is)"""
     if (xdpi, ydpi) == (600, 600):
         return gray
+    if not (DPI[0] <= xdpi <= DPI[1] and DPI[0] <= ydpi <= DPI[1]):
+        raise ValueError(f"unsupported resolution {xdpi} x {ydpi} dpi")
     from PIL import Image
     h, w = gray.shape
     size = (max(1, round(w * 600 / xdpi)), max(1, round(h * 600 / ydpi)))
+    _check_size(*size)                  # the resampled page too
     return np.asarray(Image.fromarray(rows.whole(gray)).resize(size, Image.LANCZOS), dtype=np.uint8)
 
 

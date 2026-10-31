@@ -186,6 +186,28 @@ class Raster(unittest.TestCase):
             self.assertEqual(render.read_image(png)[0][0].min(), 255)
             self.assertEqual(render.read_image(jpg)[0][0].shape, (40, 30))
 
+    def test_resolution_limits(self):
+        """a raster page's resolution must be plausible (it sets how far the page is resampled); a photo's is
+        assumed when it is not"""
+        from PIL import Image
+        g, body = self.sample()
+        with tempfile.TemporaryDirectory() as td:
+            for dpi, ok in ((0, False), (1, False), (50000, False), (300, True)):
+                hdr = bytearray(32)
+                hdr[0] = 8
+                struct.pack_into(">III", hdr, 12, g.shape[1], g.shape[0], dpi)
+                path = os.path.join(td, f"{dpi}.urf")
+                with open(path, "wb") as f:
+                    f.write(b"UNIRAST\x00" + struct.pack(">I", 1) + bytes(hdr) + bytes(body))
+                pages = render.iter_document(path, "image/urf", 4958, 7016, td)[1]
+                if ok:
+                    self.assertEqual(len(list(pages)), 1)
+                else:
+                    self.assertRaises(ValueError, list, pages)
+            jpg = os.path.join(td, "a.jpg")
+            Image.new("L", (40, 30), 128).save(jpg, dpi=(1, 1))
+            self.assertEqual(render.read_image(jpg)[0][1], 300)
+
     def test_urf(self):
         g, body = self.sample()
         hdr = bytearray(32)
