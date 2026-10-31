@@ -118,6 +118,14 @@ def split_gray(gray_mask, thin_r, near_r):
     return big | near, thin & ~near
 
 
+def _split_gray(g, thin_r, near_r, y, n):
+    """split_gray of the gray pixels of a window of rows (0 < g < 255), for its rows y..y+n; in C (native/raster.c)
+    if available"""
+    if native.library():
+        return native.split_gray(np.ascontiguousarray(g), thin_r, near_r, y, n)
+    return tuple(x[y:y + n] for x in split_gray((g > 0) & (g < 255), thin_r, near_r))
+
+
 @functools.lru_cache(maxsize=None)
 def _native_levels(toner_save, thin_boost, n):
     """render_native's gray levels for every pair of source pixels, key = full * 256 + half (the rows weighted 1 and
@@ -175,24 +183,23 @@ def _native(src, rows400, toner_save, thin_boost, chunk):
             gray = ((full > 0) & (full < 255)).any()
         if gray:                                      # gray: at least half of a pixel (its full source)
             full = rows600(full_rows[a:b])
-            areas, thin = split_gray((full > 0) & (full < 255), (3, 4), (14, 20))
+            areas, thin = _split_gray(full, (3, 4), (14, 20), k0 - a, k1 - k0)
             n = int(round(1.0 / (2 * tiled(tile, k0, 0, min(16, k1 - k0), min(16, w)).min())))
             solid, screened = _native_levels(toner_save, thin_boost, n)
             if c:
-                native.gray4(win, lo, h600, k0, k1, areas[k0 - a:k1 - a], thin[k0 - a:k1 - a], screened, solid, tidx,
-                             out)
+                native.gray4(win, lo, h600, k0, k1, areas, thin, screened, solid, tidx, out)
                 yield out
                 continue
             if offset is None:
                 offset = tiled(tidx << 16, 0, 0, 16, w)   # threshold index * 65536
             for r0 in range(k0, k1, 128):             # 128 rows at a time: index arrays take 8 bytes a pixel
                 r1 = min(k1, r0 + 128)
-                i, o = slice(r0 - a, r1 - a), slice(r0 - k0, r1 - k0)
-                key = full[i].astype(np.intp) << 8 | rows600(half_rows[r0:r1])
+                i = slice(r0 - k0, r1 - k0)
+                key = full[r0 - a:r1 - a].astype(np.intp) << 8 | rows600(half_rows[r0:r1])
                 if areas[i].any():
-                    np.copyto(out[o], np.take(screened, key + offset[np.arange(r0, r1) % 16]), where=areas[i])
+                    np.copyto(out[i], np.take(screened, key + offset[np.arange(r0, r1) % 16]), where=areas[i])
                 if thin[i].any():
-                    np.copyto(out[o], np.take(solid, key), where=thin[i])
+                    np.copyto(out[i], np.take(solid, key), where=thin[i])
         yield out
 
 
@@ -230,9 +237,9 @@ def _dots(src, toner_save, thin_boost, chunk):
             if areas_on is None:
                 areas_on, thin_on = (x.ravel() for x in _dots_2bpp(toner_save, thin_boost))
                 col = np.arange(w) % 8
-            areas, thin = split_gray((g > 0) & (g < 255), (4, 4), (20, 20))
+            areas, thin = _split_gray(g, (4, 4), (20, 20), y0 - a, y1 - y0)
             for r0 in range(y0, y1, 128):             # 128 rows at a time: index arrays take 8 bytes a pixel
-                r1, i = min(y1, r0 + 128), slice(r0 - a, min(y1, r0 + 128) - a)
-                idx = g[i].astype(np.intp) * 64 + (np.arange(r0, r1) % 8 * 8)[:, None] + col
-                v[r0 - y0:r1 - y0][(areas[i] & areas_on[idx]) | (thin[i] & thin_on[idx])] = 3
+                r1, i = min(y1, r0 + 128), slice(r0 - y0, min(y1, r0 + 128) - y0)
+                idx = own[i].astype(np.intp) * 64 + (np.arange(r0, r1) % 8 * 8)[:, None] + col
+                v[i][(areas[i] & areas_on[idx]) | (thin[i] & thin_on[idx])] = 3
         yield v

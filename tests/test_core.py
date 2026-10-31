@@ -270,6 +270,22 @@ class Rows(unittest.TestCase):
             for a, b in zip(*res):
                 self.assertTrue(np.array_equal(a, b))
 
+    @unittest.skipUnless(native.library(), "no C compiler")
+    def test_c_split_gray_matches_python(self):
+        """split_gray in C (its erosions and dilations too) gives exactly what the numpy reference gives"""
+        rng = np.random.default_rng(5)
+        for trial in range(400):
+            h, w = int(rng.integers(1, 90)), int(rng.integers(1, 90))
+            g = rng.choice([0, 1, 60, 128, 200, 254, 255, 255], (h, w)).astype(np.uint8)
+            if trial % 4 == 0:
+                g[rng.random((h, w)) < rng.random()] = 128
+            thin_r, near_r = tuple(rng.integers(0, 6, 2)), tuple(rng.integers(0, 25, 2))
+            y = int(rng.integers(0, h))
+            n = int(rng.integers(1, h - y + 1))
+            ref = screens.split_gray((g > 0) & (g < 255), thin_r, near_r)
+            for a, b in zip(native.split_gray(g, thin_r, near_r, y, n), ref):
+                self.assertTrue(np.array_equal(a, b[y:y + n]))
+
     def test_raster_pages_as_rows(self):
         """URF pages decoded a few rows at a time are the pages decoded whole; pages not taken are skipped"""
         rng = np.random.default_rng(6)

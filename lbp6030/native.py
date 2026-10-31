@@ -1,5 +1,5 @@
-"""The band encoder and check (native/bandcodec.c), and the raster line decoder, snap_antialiasing, the 4 bpp halftone
-levels and packing (native/raster.c) in C, built with the system C compiler on first use. Without a compiler, or with
+"""The band encoder and check (native/bandcodec.c), and the raster line decoder, snap_antialiasing, split_gray, the
+4 bpp halftone levels and packing (native/raster.c) in C, built with the system C compiler on first use. Without a compiler, or with
 LBP6030_NATIVE=0, the Python versions are used; both give the same results."""
 import ctypes
 import os
@@ -49,6 +49,8 @@ def _build():
     lib.lbp_gray4.restype = None
     lib.lbp_pack.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_long]
     lib.lbp_pack.restype = None
+    lib.lbp_split_gray.argtypes = [ctypes.c_void_p] + [ctypes.c_long] * 8 + [ctypes.c_void_p, ctypes.c_void_p]
+    lib.lbp_split_gray.restype = ctypes.c_int
     return lib
 
 
@@ -133,3 +135,12 @@ def pack(vals, ls, bpp):
     out = np.empty((vals.shape[0], ls), dtype=np.uint8)
     _lib.lbp_pack(_ptr(vals), vals.shape[0], vals.shape[1], bpp, _ptr(out), ls)
     return out
+
+
+def split_gray(g, thin_r, near_r, y, n):
+    """(areas, thin) for rows y..y+n of a window of gray rows: see lbp_split_gray in native/raster.c"""
+    areas, thin = (np.empty((n, g.shape[1]), dtype=bool) for _ in range(2))
+    if _lib.lbp_split_gray(_ptr(g), g.shape[0], g.shape[1], thin_r[0], thin_r[1], near_r[0], near_r[1], y, n,
+                           _ptr(areas), _ptr(thin)):
+        raise MemoryError("lbp_split_gray")
+    return areas, thin

@@ -193,3 +193,85 @@ void lbp_pack(const uint8_t *v, long rows, long w, int bpp, uint8_t *out, long l
             o[j / per] |= (uint8_t)(s[j] << (8 - bpp * (j % per + 1)));
     }
 }
+
+/* q[j] = p[j] & p[j + k] for j < n (p: n + k bytes) */
+static void and_shifted(const uint8_t *restrict p, long n, long k, uint8_t *restrict q) {
+    for (long j = 0; j < n; j++)
+        q[j] = p[j] & p[j + k];
+}
+
+/* screens.erode (dilate = 0) or screens.dilate (dilate = 1) of a rows x w mask (bytes 0 / 1) into out: the AND (OR)
+   of the (2 ry + 1) x (2 rx + 1) rectangle around each pixel, unset (set) where it leaves the mask. Along a row by
+   doubling spans (p, q: w + 2 rx + 1 bytes each), down the columns by run lengths (run: w). */
+static void morph(const uint8_t *m, long rows, long w, long ry, long rx, int dilate, uint8_t *out, uint8_t *t,
+                  uint8_t *p, uint8_t *q, uint16_t *run) {
+    long nx = 2 * rx + 1, ny = 2 * ry + 1, span = 1;
+    uint16_t cap = ny < 65535 ? (uint16_t)ny : 65535;   /* run lengths count up to ny */
+    uint8_t inv = dilate ? 1 : 0;                       /* dilate(m) = ~erode(~m) */
+    while (2 * span <= nx)
+        span *= 2;
+    for (long i = 0; i < rows; i++) {                   /* t: erosion along the row */
+        const uint8_t *s = m + i * w;
+        uint8_t *ti = t + i * w, *a = p, *b = q;
+        for (long j = 0; j < w; j++)
+            a[j] = s[j] ^ inv;
+        memset(a + w, 0, nx);                           /* past the row end: unset */
+        memset(b + w, 0, nx);
+        for (long k = 1; k < span; k *= 2) {           /* a[j]: AND of the span from j */
+            and_shifted(a, w, k, b);
+            uint8_t *x = a;
+            a = b;
+            b = x;
+        }
+        for (long j = 0; j < rx && j < w; j++)
+            ti[j] = 0;
+        if (rx < w)
+            and_shifted(a, w - rx, nx - span, ti + rx);
+    }
+    memset(run, 0, w * sizeof *run);
+    for (long r = 0; r < rows; r++) {                   /* down the columns: row r - ry is done at row r */
+        const uint8_t *tr = t + r * w;
+        for (long j = 0; j < w; j++) {
+            uint16_t n = run[j] < cap ? run[j] + 1 : cap;
+            run[j] = tr[j] ? n : 0;
+        }
+        if (r >= ry) {
+            uint8_t *o = out + (r - ry) * w;
+            for (long j = 0; j < w; j++)
+                o[j] = (run[j] >= cap) ^ inv;
+        }
+    }
+    for (long i = rows - ry > 0 ? rows - ry : 0; i < rows; i++)
+        memset(out + i * w, inv, w);
+}
+
+/* screens.split_gray of the gray pixels of a window of rows (0 < v < 255), for its rows y..y+n: areas = big gray
+   areas and the thin bits near them, thin = the other thin gray features. thin_r (ty, tx), near_r (ry, rx).
+   Returns -1 if out of memory. */
+int lbp_split_gray(const uint8_t *g, long rows, long w, long ty, long tx, long ry, long rx, long y, long n,
+                   uint8_t *areas, uint8_t *thin) {
+    long size = rows * w, row = w + 2 * (tx > rx ? tx : rx) + 1;
+    uint8_t *mem = malloc(4 * size + 2 * row);
+    uint16_t *run = malloc(w * sizeof *run);
+    if (!mem || !run) {
+        free(mem);
+        free(run);
+        return -1;
+    }
+    uint8_t *m = mem, *a = m + size, *b = a + size, *t = b + size, *p = t + size, *q = p + row;
+    for (long k = 0; k < size; k++)
+        m[k] = (uint8_t)(g[k] - 1) < 254;
+    morph(m, rows, w, ty, tx, 0, a, t, p, q, run);      /* a: m eroded */
+    morph(a, rows, w, ty, tx, 1, b, t, p, q, run);      /* b: big = that dilated, and m */
+    for (long k = 0; k < size; k++)
+        b[k] &= m[k];
+    morph(b, rows, w, ry, rx, 1, a, t, p, q, run);      /* a: big dilated, for the thin bits near big areas */
+    for (long k = y * w; k < (y + n) * w; k++) {
+        uint8_t th = m[k] & !b[k], near = th & a[k];
+        areas[k - y * w] = b[k] | near;
+        thin[k - y * w] = th & !near;
+    }
+    free(mem);
+    free(run);
+    return 0;
+}
