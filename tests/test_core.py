@@ -832,7 +832,8 @@ class Server(unittest.TestCase):
                 server._log["out"].close()
                 server._log.update(saved)
             self.assertIn("two", read(path).decode())
-        with mock.patch.object(server.subprocess, "Popen", side_effect=OSError) as popen:
+        with mock.patch.object(server.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=OSError) as popen:
             server.notify("-x", "a\0b")                         # never raises
         self.assertNotIn("\0", "".join(popen.call_args.args[0]))
 
