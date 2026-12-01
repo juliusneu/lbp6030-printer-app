@@ -899,6 +899,52 @@ class Server(unittest.TestCase):
         self.assertEqual((attrs["job-impressions"], attrs["job-impressions-completed"]), ([40], [12]))
         self.assertEqual(printer.state_message(), "Printing (12 of 40 pages).")
 
+    def test_stopped_after_error(self):
+        """a printer that is fine again after an error but prints nothing more ends the job, naming the pages
+        still to print"""
+        printer = server.Printer("192.0.2.1", "test", 0)
+        self.addCleanup(shutil.rmtree, printer.spool, True)
+        job = server.Job(1, ipp.Request(self.message(0, 0x0002, [])))
+        job.state, job.sheets, job.impressions, job.counter_start = server.PROCESSING, 20, 20, 1000
+        printer.current = job
+
+        def status(state, pages, *reasons):
+            return dict(reachable=True, state=state, errors=[], reasons=list(reasons), pages=pages,
+                        toner_level=None, toner_max=None, toner_name=None)
+        polls = iter([status("idle", 1008, "media-empty-error")] + [status("idle", 1008)] * 5)
+        with mock.patch.object(device, "status", lambda host: next(polls)), \
+                mock.patch.object(device.time, "sleep"), mock.patch.object(server, "STOPPED_AFTER", 0):
+            self.assertFalse(printer._count_printed(job))
+        self.assertEqual(printer._unprinted(job), "The printer stopped after it ran out of paper: 8 of 20 sheets "
+                                                  "printed. Pages 9–20 still need printing.")
+
+    def test_not_stopped(self):
+        """a printer that is busy, still out of paper, or never had an error is waited for"""
+        printer = server.Printer("192.0.2.1", "test", 0)
+        self.addCleanup(shutil.rmtree, printer.spool, True)
+        job = server.Job(1, ipp.Request(self.message(0, 0x0002, [])))
+        job.sheets, job.impressions, job.counter_start, job.active = 10, 10, 0, time.time() - 1000
+        st = dict(reachable=True, state="idle", errors=[], reasons=["toner-low-warning"], pages=3)
+        self.assertFalse(printer._stopped(job, st))                       # no error during the job
+        job.trouble.add("media-jam-error")
+        self.assertTrue(printer._stopped(job, st))
+        for change in (dict(state="printing"), dict(state="warmup"), dict(reasons=["media-jam-error"]),
+                       dict(reachable=False)):
+            self.assertFalse(printer._stopped(job, dict(st, **change)), change)
+        job.active = time.time()
+        self.assertFalse(printer._stopped(job, st))                       # sat still only briefly
+
+    def test_remaining_pages(self):
+        """pages still to print: of the page-ranges asked for; unknown for several copies"""
+        job = server.Job(1, ipp.Request(self.message(0, 0x0002, [])))
+        job.sheets = 8
+        self.assertEqual(server.remaining_pages(job, 3), "4–8")
+        self.assertIsNone(server.remaining_pages(job, 8))
+        job.attrs["page-ranges"] = (0, [(2, 4), (7, 7), (9, 12)])
+        self.assertEqual(server.remaining_pages(job, 2), "4, 7, 9–12")
+        job.attrs["copies"] = (0, [2])
+        self.assertIsNone(server.remaining_pages(job, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

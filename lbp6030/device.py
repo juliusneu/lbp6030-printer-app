@@ -155,14 +155,16 @@ def send(data, host, port=9100, stall=30, timeout=1800, report=lambda st: None, 
         s.close()
 
 
-def wait_printed(host, pages_before, sheets, report=lambda st: None, timeout=900, poll=2.0):
-    """poll until the page counter rose by `sheets` (True) or `timeout` seconds passed (False).
-    `report(status)` is called on every poll, e.g. to forward paper-out to IPP clients."""
+def wait_printed(host, pages_before, sheets, report=lambda st: None, timeout=900, poll=2.0, give_up=lambda st: False):
+    """poll until the page counter rose by `sheets` (True), `timeout` seconds passed or `give_up(status)` is true
+    (False). `report(status)` is called on every poll, e.g. to forward paper-out to IPP clients."""
     end = time.time() + timeout
     while time.time() < end:
         st = status(host)
         report(st)
         if st["pages"] is not None and pages_before is not None and st["pages"] >= pages_before + sheets:
             return True
+        if give_up(st):
+            return False
         time.sleep(poll)
     return False

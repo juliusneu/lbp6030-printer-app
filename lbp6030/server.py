@@ -34,6 +34,7 @@ MAX_REQUEST = 1 << 30                     # request bodies and decompressed docu
 MAX_ATTRIBUTES = 1 << 20                  # the IPP attributes before the document
 MAX_CLIENTS = 32                          # connections served at a time
 PRINTER_WAIT = 3600                       # a job waits this long for a printer that is switched off or asleep
+STOPPED_AFTER = 120                       # a job whose printer had an error, then sat still this long, has ended
 LOG_MAX = 1 << 20                         # the log file is rotated at 1 MB; the previous one is kept as *.1.log
 SHARED = ipaddress.ip_network("100.64.0.0/10")   # shared address space (RFC 6598), not routed on the internet
 JOB_TIMEOUT = 60                          # multiple-operation-time-out: a created job must get its document by then
@@ -172,6 +173,21 @@ NOTICES = {"media-empty-error": "Out of paper. Load paper and press the Paper ke
            "other-error": "The printer needs attention."}
 
 
+def remaining_pages(job, printed):
+    """the pages of a one-copy job after its first `printed` sheets, as "5–9, 12" (None when unknown)"""
+    if job.sheets is None or int(job.value("copies", 1)) != 1:
+        return None
+    ranges = job.attrs.get("page-ranges", (0, []))[1]
+    pages = [p for lo, hi in ranges for p in range(lo, hi + 1)][:job.sheets] if ranges else range(1, job.sheets + 1)
+    spans = []
+    for p in pages[printed:]:
+        if spans and p == spans[-1][1] + 1:
+            spans[-1][1] = p
+        else:
+            spans.append([p, p])
+    return ", ".join(f"{a}–{b}" if b > a else str(a) for a, b in spans) or None
+
+
 def notify(title, message):
     """a desktop notification (macOS: osascript, Linux: notify-send) where available; the text is passed as
     arguments, never as script. Never raises."""
@@ -229,6 +245,7 @@ class Job:
         self.uuid = uuid.uuid4()
         self.sheets = None                        # expected, where the page count is known before printing
         self.impressions, self.printed, self.counter_start = 0, None, None   # sent; printed per the page counter
+        self.trouble, self.active = set(), None   # printer errors seen during the job; last sign of progress
         self.document, self.queued, self.cancel = None, False, threading.Event()
         self.worker = None                        # the worker process while the job is converted and sent
         self.sending = False
@@ -742,15 +759,17 @@ class Printer:
             return COMPLETED, "Sent; the printer reports no page counter, so printing is not confirmed."
         if self._count_printed(job):
             return COMPLETED, ""
-        return ABORTED, "Timed out waiting for the printer."
+        return ABORTED, self._unprinted(job)
 
     def _count_printed(self, job, early=False):
         """True once the page counter shows the sheets sent; waits up to 30 minutes, after an early end only about
         as long as those sheets take to print"""
         if self.dry_run or not job.impressions or job.counter_start is None:
             return False
+        job.active = time.time()
         return device.wait_printed(self.host, job.counter_start, job.impressions, self._set_status,
-                                   timeout=60 + 10 * job.impressions if early else 1800)
+                                   timeout=60 + 10 * job.impressions if early else 1800,
+                                   give_up=lambda st: self._stopped(job, st))
 
     def _send(self, job, pieces):
         """forwards the job to the printer (or the dry-run file) piece by piece, as the worker produces them:
@@ -832,8 +851,35 @@ class Printer:
                     self.noticed.add(r)
                     notify(self.name, NOTICES[r])
         job = self.current
-        if job is not None and job.counter_start is not None and st.get("pages") is not None:
-            job.printed = max(0, min(job.impressions, st["pages"] - job.counter_start))
+        if job is not None and job.counter_start is not None:
+            before, errors = job.printed, [r for r in st["reasons"] if r.endswith("-error")]
+            if st.get("pages") is not None:
+                job.printed = max(0, min(job.impressions, st["pages"] - job.counter_start))
+            job.trouble.update(errors)
+            if errors or st["state"] in ("printing", "warmup") or job.printed != before or job.active is None:
+                job.active = time.time()
+
+    def _stopped(self, job, st):
+        """True when the printer had an error during the job (out of paper, a jam), is fine again, and has printed
+        nothing and done nothing for STOPPED_AFTER seconds: it has dropped the rest of the job, so waiting for the
+        page counter would only keep the job "printing" for half an hour"""
+        return (bool(job.trouble) and st["reachable"] and not any(r.endswith("-error") for r in st["reasons"])
+                and st["state"] not in ("printing", "warmup") and job.active is not None
+                and time.time() - job.active >= STOPPED_AFTER)
+
+    def _unprinted(self, job):
+        """the end message of a job whose sheets did not all print: why, how many printed, which pages are left"""
+        printed, total = job.printed or 0, job.sheets or job.impressions
+        if "media-empty-error" in job.trouble:
+            why = "The printer stopped after it ran out of paper"
+        elif job.trouble:
+            why = "The printer stopped after an error (" + ", ".join(
+                REASONS.get(r, r) for r in sorted(job.trouble)) + ")"
+        else:
+            why = "Timed out waiting for the printer"
+        message = f"{why}: {printed} of {total} sheets printed."
+        left = remaining_pages(job, printed)
+        return message + f" Pages {left} still need printing." if left else message
 
     def _refresh(self):
         st = device.status(self.host)
